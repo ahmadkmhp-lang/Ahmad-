@@ -1277,8 +1277,8 @@ class Slot:
                         current = await self.inspect("sync", after=True)
                         transient_until = 0.0
                     except Exception as exc:
-                        message = str(exc)
-                        if "Execution context was destroyed" in message or "navigation" in message:
+                        err_msg = str(exc)
+                        if "Execution context was destroyed" in err_msg or "navigation" in err_msg:
                             if not transient_until:
                                 transient_until = time.monotonic() + 5
                             if time.monotonic() < transient_until:
@@ -1480,8 +1480,8 @@ class Slot:
                 result = await self.inspect(after=True)
                 transient = 0
             except Exception as exc:
-                message = str(exc)
-                if "Execution context was destroyed" in message or "navigation" in message:
+                err_msg = str(exc)
+                if "Execution context was destroyed" in err_msg or "navigation" in err_msg:
                     transient += 1
                     if transient <= 3:
                         if transient == 1:
