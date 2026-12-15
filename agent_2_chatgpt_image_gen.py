@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.10 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.11 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.10"
+VERSION = "V11.11"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -489,14 +489,15 @@ DOM = r"""function inspectComposer(a) {
  const urlFail=reason=>fail(`${reason}: ${location.href} (expected cid=${a.id})`);
  if(location.origin!=='https://chatgpt.com') return urlFail('Unexpected origin');
  const cid=location.pathname.match(/^\/c\/([a-z0-9-]+)/i)?.[1]||'';
+ if(a.op==='sync')
+   return {cid,users:users.length,href:location.href};
  if(a.after){
-   // Wait through routing changes without rebinding an existing tab to another chat.
-   if(!cid||(a.id&&cid!==a.id))return {waiting:true,users:users.length,chat:cid,href:location.href};
+   // Turn 1 may replace ChatGPT's temporary redirect UUID with the server UUID.
+   // Later turns stay locked to the established conversation.
+   if(!cid||(a.count>1&&a.id&&cid!==a.id))return {waiting:true,users:users.length,chat:cid,href:location.href};
  }else if(a.id ? cid!==a.id : location.pathname!=='/'){
    return urlFail('Unexpected conversation URL');
  }
- if(a.op==='sync'&&cid&&(!a.id||a.id===cid))
-     return {cid,users:users.length};
  if(users.length>a.count || (!a.after && (a.id ? users.length<1 : users.length!==a.count)))
      return fail('Unexpected user turn count');
  if(!a.after && !users.length && (answers.length || all('[data-testid^=conversation-turn-]',main).length))
@@ -1020,8 +1021,14 @@ DOM = r"""function inspectComposer(a) {
    return {locatorSend:true};
  }
  const hasDraft=entries.some(r=>r.usable&&!r.kind.startsWith('root-')&&r.value.trim());
+ let removable=remove;
+ if(a.op==='cleanup'){
+   for(const el of deep('[data-wg-remove]'))el.removeAttribute('data-wg-remove');
+   removable=deep(buttons,root).filter(b=>/remove|discard|delete attachment|हटाएं/i.test(describe(b)));
+   for(const b of removable)b.setAttribute('data-wg-remove','yes');
+ }
  return {editor:true,editorTag,editorId,empty,ready,exact,attached,busy,hasDraft,notice:alerts,dialogText,
-         length:value.length,source,sizes};
+         length:value.length,source,sizes,remove:removable.length};
 }"""
 
 
@@ -1053,7 +1060,7 @@ class Slot:
         state = await asyncio.wait_for(self.page.evaluate(DOM, args), 12)
         if state.get("error"):
             raise RuntimeError(state["error"])
-        if after and state.get("cid"):
+        if after and state.get("cid") and (state.get("matched") is True or op == "sync"):
             self.cid = state["cid"]
         notice = state.get("notice", "")
         dialog_text = state.get("dialogText", "")
@@ -1167,6 +1174,28 @@ class Slot:
                 return
         raise RuntimeError(f"{self.name}: restored draft did not clear")
 
+    async def clear_composer(self, bound):
+        await self.foreground(bound)
+        for _ in range(20):
+            state = await self.inspect("cleanup")
+            if state.get("busy"):
+                await asyncio.sleep(0.25)
+                continue
+            if state.get("remove"):
+                controls = self.page.locator('[data-wg-remove=yes]')
+                if await controls.count():
+                    with suppress(Exception):
+                        await controls.evaluate_all("(els) => els.forEach(el => el.click())")
+                    await asyncio.sleep(0.25)
+                    continue
+            if state.get("hasDraft"):
+                await self.clear_draft(bound)
+                continue
+            if state.get("editor") and state.get("empty"):
+                return
+            await asyncio.sleep(0.25)
+        raise RuntimeError(f"{self.name}: composer did not clear")
+
     async def clean_start(self):
         await self.foreground(self.page)
         # Hydration can restore a saved draft after the first empty render.
@@ -1227,6 +1256,7 @@ class Slot:
         self.anchor_name = anchor.name if self.ref else ""
         # Never retry a click, including when its acknowledgement is lost.
         async with self.lock:
+            recovering = self.resync
             await self.cooldown.wait(self.name)
             if self.page.is_closed():
                 self.page = await self.page.context.new_page()
@@ -1277,6 +1307,9 @@ class Slot:
                     if st.get("editor") and not st["busy"]:
                         break
                     await asyncio.sleep(0.5)
+            if recovering or not st["empty"] or st.get("hasDraft"):
+                await self.clear_composer(bound)
+                st = await self.inspect()
             if not st["empty"]:
                 raise RuntimeError("Unexpected attachment before composing")
             if self.ref and st.get("hasDraft"):
@@ -1339,6 +1372,27 @@ class Slot:
                             self.count += 1
                             log(f"{self.name}: sent once, verified {len(self.text)} characters "
                                 f"via {st.get('source', 'editor')}")
+                            if self.count == 1:
+                                # Hold the UI lock until the turn-1 redirect UUID settles.
+                                settle_deadline = time.monotonic() + 8
+                                settled_cid = ""
+                                stable_since = 0.0
+                                while time.monotonic() < settle_deadline:
+                                    current = await self.inspect("sync", after=True)
+                                    cid = current.get("cid") or ""
+                                    users = current.get("users", 0)
+                                    if cid and users >= 1:
+                                        if cid != settled_cid:
+                                            settled_cid = cid
+                                            stable_since = time.monotonic()
+                                        elif time.monotonic() - stable_since >= 1.0:
+                                            self.cid = cid
+                                            self.count = max(self.count, users)
+                                            break
+                                    else:
+                                        settled_cid = ""
+                                        stable_since = 0.0
+                                    await asyncio.sleep(0.25)
                             return
                         # An explicit no-click result may be a transient DOM change.
                         # A lost acknowledgement raises instead of submitting again.
