@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.11 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.12 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.11"
+VERSION = "V11.12"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -1268,8 +1268,23 @@ class Slot:
             if self.resync and (self.cid or self.count):
                 # Only reconcile on the bound conversation, never on an empty loading page.
                 await self.foreground(bound)
+                if self.cid:
+                    with suppress(Exception):
+                        await bound.wait_for_load_state("domcontentloaded", timeout=5000)
+                transient_until = 0.0
                 for _ in range(40):
-                    current = await self.inspect("sync", after=True)
+                    try:
+                        current = await self.inspect("sync", after=True)
+                        transient_until = 0.0
+                    except Exception as exc:
+                        message = str(exc)
+                        if "Execution context was destroyed" in message or "navigation" in message:
+                            if not transient_until:
+                                transient_until = time.monotonic() + 5
+                            if time.monotonic() < transient_until:
+                                await asyncio.sleep(0.25)
+                                continue
+                        raise
                     if current.get("cid"):
                         self.cid = current["cid"]
                         self.count = max(self.count, current.get("users", 0))
@@ -1456,10 +1471,41 @@ class Slot:
         next_log = time.monotonic() + 20
         next_foreground = time.monotonic() + 45
         key, since = None, 0
+        stalled_since: Optional[float] = None
+        reloads = 0
+        transient = 0
         while time.monotonic() < deadline:
             await asyncio.sleep(1)
-            result = await self.inspect(after=True)
+            try:
+                result = await self.inspect(after=True)
+                transient = 0
+            except Exception as exc:
+                message = str(exc)
+                if "Execution context was destroyed" in message or "navigation" in message:
+                    transient += 1
+                    if transient <= 3:
+                        if transient == 1:
+                            log(f"{self.name} IMG-{n:02}: transient navigation during poll; retrying")
+                        await asyncio.sleep(1.5)
+                        continue
+                raise
             now = time.monotonic()
+            if (result.get("images", 0) == 0 and not result.get("stop", False)
+                    and result.get("matched", False) and result.get("chat")):
+                if stalled_since is None:
+                    stalled_since = now
+                elif now - stalled_since >= 30 and reloads < 2:
+                    log(f"{self.name} IMG-{n:02}: finished (stop=False) with images=0 for 30s — reloading same chat ({reloads + 1}/2)")
+                    async with self.lock:
+                        await self.page.reload(wait_until="domcontentloaded", timeout=60000)
+                    await asyncio.sleep(2)
+                    reloads += 1
+                    stalled_since = None
+                    key = None
+                    since = 0
+                    continue
+            else:
+                stalled_since = None
             if now >= next_foreground:
                 if result.get("images", 0) == 0 and (not result.get("stop", False) or not result.get("matched", False)):
                     async with self.lock:
