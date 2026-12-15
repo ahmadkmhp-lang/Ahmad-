@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.9 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.10 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.9"
+VERSION = "V11.10"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -497,7 +497,8 @@ DOM = r"""function inspectComposer(a) {
  }
  if(a.op==='sync'&&cid&&(!a.id||a.id===cid))
      return {cid,users:users.length};
- if(users.length>a.count || (!a.after && users.length!==a.count)) return fail('Unexpected user turn count');
+ if(users.length>a.count || (!a.after && (a.id ? users.length<1 : users.length!==a.count)))
+     return fail('Unexpected user turn count');
  if(!a.after && !users.length && (answers.length || all('[data-testid^=conversation-turn-]',main).length))
      return fail('Stale chat history');
  const progress='[aria-busy=true],[role=progressbar],progress,[data-state=uploading],[data-state=loading],[data-is-streaming=true],[data-testid*=loading i],[aria-label*=uploading i],[class*=animate-spin],[class*=animate-pulse],[class*=shimmer]';
@@ -576,19 +577,24 @@ DOM = r"""function inspectComposer(a) {
    const images=user && main!==document ? visible('img',main).filter(im=>large(im)&&afterUser(im)) : [];
    const status={users:users.length,replies:replies.length,images:images.length,stop,chat:cid,
                  matched:false,notice:alerts,dialogText};
-   if(!user||users.length!==a.count)return status;
+   status.cid=cid;
+   if(!user||users.length>a.count)return status;
    const compact=s=>String(s||'').replace(/[\u200b\ufeff]/g,'').replace(/\s+/gu,' ').trim();
    const expected=compact(a.text);
    const head=Array.from(expected).slice(0,100).join('');
+   const core=Array.from(expected).slice(180,280).join('');
    const tail=Array.from(expected).slice(-60).join('');
    let starts=false;
    const matches=text=>{
      const s=compact(text);
      if(s.includes(expected))return true;
      const first=s.indexOf(head);
-     if(first<0)return false;
+     const coreAt=core?s.indexOf(core):-1;
+     const tailAt=tail?s.indexOf(tail):-1;
+     if(first<0&&coreAt<0&&tailAt<0)return false;
      starts=true;
-     return s.lastIndexOf(tail)>=first+head.length;
+     const end=s.lastIndexOf(tail);
+     return (first>=0&&end>=first+head.length)||(coreAt>=0&&end>=coreAt+core.length);
    };
    const bubbles=[user].concat(all('[data-user-message-bubble],.whitespace-pre-wrap',user));
    const matched=bubbles.some(e=>{
@@ -608,12 +614,11 @@ DOM = r"""function inspectComposer(a) {
          more.click();
        }
      }
-     // With the exact opening verified, a ready image can still authorize this
+     // With a verified prompt anchor, a ready image can still authorize this
      // turn even if ChatGPT keeps the user bubble truncated in the DOM.
      if(!starts)return status;
    }
    status.matched=matched;
-   status.cid=cid;
    status.notice=alerts+'\n'+replies.map(e=>e.innerText).join('\n');
    if(!cid||stop||replies.some(e=>e.matches(progress)||visible(progress,e).length||
        /creating image|generating image|image creation in progress/i.test(e.innerText)))return status;
@@ -1235,9 +1240,14 @@ class Slot:
                 await self.foreground(bound)
                 for _ in range(40):
                     current = await self.inspect("sync", after=True)
-                    if current.get("cid") and current.get("users"):
-                        self.count = current["users"]
+                    if current.get("cid"):
+                        self.cid = current["cid"]
+                        self.count = max(self.count, current.get("users", 0))
                         self.resync = False
+                        break
+                    href = (current.get("href") or "").split("?", 1)[0].rstrip("/")
+                    if href == HOME.rstrip("/"):
+                        self.cid, self.count, self.resync = "", 0, False
                         break
                     await asyncio.sleep(0.25)
                 else:
@@ -1390,16 +1400,23 @@ class Slot:
         await self.send(output(folder, 1))
         deadline = time.monotonic() + float(self.cfg["generation_timeout_sec"])
         next_log = time.monotonic() + 20
+        next_foreground = time.monotonic() + 45
         key, since = None, 0
         while time.monotonic() < deadline:
             await asyncio.sleep(1)
             result = await self.inspect(after=True)
-            if time.monotonic() >= next_log:
+            now = time.monotonic()
+            if now >= next_foreground:
+                if result.get("images", 0) == 0 and (not result.get("stop", False) or not result.get("matched", False)):
+                    async with self.lock:
+                        await self.page.bring_to_front()
+                next_foreground = now + 45
+            if now >= next_log:
                 log(f"{self.name} IMG-{n:02} waiting: users={result.get('users', 0)} "
                     f"replies={result.get('replies', 0)} images={result.get('images', 0)} "
                     f"stop={result.get('stop', False)} cid={result.get('chat') or '-'} "
                     f"matched={result.get('matched', False)}")
-                next_log = time.monotonic() + 20
+                next_log = now + 20
             if key != result.get("key"):
                 key, since = result.get("key"), time.monotonic()
             if key and time.monotonic() - since >= 4:
