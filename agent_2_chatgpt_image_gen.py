@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.12 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.13 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.12"
+VERSION = "V11.13"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -481,7 +481,7 @@ DOM = r"""function inspectComposer(a) {
  const enabled=e=>e && !e.matches(':disabled,[aria-disabled=true]') && !e.closest('[inert]');
  const clean=e=>!e.closest('aside,nav,[role=navigation],[role=dialog],[data-testid*=sidebar]');
  const main=document.querySelector('main')||document;
- const units=s=>{const es=all(s,main).filter(clean);return es.filter(e=>!es.some(p=>p!==e&&p.contains(e)))};
+ const units=s=>{const es=all(s,main).filter(e=>clean(e)&&shown(e));return es.filter(e=>!es.some(p=>p!==e&&p.contains(e)))};
  const userSelector='[data-turn=user],[data-message-author-role=user],[data-user-message-bubble=true],[data-content-search-unit-key$=":user"],[data-chatgpt-search-unit-key$=":user"]';
  const users=units(userSelector);
  const answers=units('[data-turn=assistant],[data-turn=tool],[data-message-author-role=assistant],[data-message-author-role=tool],[data-markdown-text-style="assistant-message"],[data-content-search-unit-key$=":assistant"],[data-chatgpt-search-unit-key$=":assistant"]');
@@ -499,8 +499,8 @@ DOM = r"""function inspectComposer(a) {
    return urlFail('Unexpected conversation URL');
  }
  if(users.length>a.count || (!a.after && (a.id ? users.length<1 : users.length!==a.count)))
-     return fail('Unexpected user turn count');
- if(!a.after && !users.length && (answers.length || all('[data-testid^=conversation-turn-]',main).length))
+     return fail(`Unexpected user turn count (users=${users.length}, expected=${a.count}, path=${location.pathname}, cid=${cid||'-'}, first=${users[0]?users[0].tagName+'['+(users[0].getAttribute('data-testid')||users[0].getAttribute('data-turn')||users[0].getAttribute('data-message-author-role')||'')+']':'-'})`);
+ if(!a.after && !users.length && (answers.length || visible('[data-testid^=conversation-turn-]',main).length))
      return fail('Stale chat history');
  const progress='[aria-busy=true],[role=progressbar],progress,[data-state=uploading],[data-state=loading],[data-is-streaming=true],[data-testid*=loading i],[aria-label*=uploading i],[class*=animate-spin],[class*=animate-pulse],[class*=shimmer]';
  const stop=visible(buttons).some(b=>clean(b)&&/stop-button|stop generating|stop streaming|stop response|^stop$|रोकें/.test(label(b)));
