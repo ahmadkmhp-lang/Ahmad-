@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.13 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.14 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.13"
+VERSION = "V11.14"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -1040,19 +1040,41 @@ class Limited(Exception):
     """Explicit rate-limit response."""
 
 
+class SameChat(RuntimeError):
+    """This tab landed on the conversation the other tab owns."""
+
+
+class AccountSwitched(RuntimeError):
+    """The user switched ChatGPT ID while this tab was working."""
+
+
 class Slot:
-    def __init__(self, page, number, cfg, lock, cooldown):
+    def __init__(self, page, number, cfg, lock, cooldown, episode_cids=None):
         self.page = page
         self.name = f"TAB-{number}"
         self.cfg = cfg
         self.lock = lock
         self.cooldown = cooldown
+        # Shared by both tabs of one episode: slot.name -> that tab's own chat id.
+        self.episode_cids: Dict[str, str] = {} if episode_cids is None else episode_cids
+        self.announced = ""
+        self.switches = 0
         self.cid = ""
         self.count = 0
         self.anchor_name = ""
         self.text, self.tail, self.ref = "", "", False
         self.preloaded = False
         self.resync = False
+
+    def other_chat(self, cid):
+        """Name of the other tab when cid is its active chat, else ''."""
+        return next((name for name, other in self.episode_cids.items()
+                     if cid and name != self.name and other == cid), "")
+
+    def announce(self):
+        if self.cid and self.cid != self.announced:
+            self.announced = self.cid
+            log(f"{self.name}: own chat locked cid={self.cid}")
 
     async def inspect(self, op="state", after=False, **kwargs):
         args = dict(op=op, id=self.cid, count=self.count, after=after,
@@ -1061,7 +1083,13 @@ class Slot:
         if state.get("error"):
             raise RuntimeError(state["error"])
         if after and state.get("cid") and (state.get("matched") is True or op == "sync"):
+            owner = self.other_chat(state["cid"])
+            if owner:
+                raise SameChat(f"{self.name}: landed on {owner}'s chat cid={state['cid']}")
             self.cid = state["cid"]
+            self.episode_cids[self.name] = self.cid
+            if state.get("matched") is True and self.count == 1:
+                self.announce()
         notice = state.get("notice", "")
         dialog_text = state.get("dialogText", "")
         if RATE_LIMIT_DIALOG_RE.search(dialog_text):
@@ -1076,6 +1104,7 @@ class Slot:
 
     async def fresh(self):
         self.cid, self.count = "", 0
+        self.episode_cids.pop(self.name, None)
         await self.page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
 
     async def upload(self, anchor):
@@ -1276,6 +1305,11 @@ class Slot:
                     try:
                         current = await self.inspect("sync", after=True)
                         transient_until = 0.0
+                    except SameChat as exc:
+                        # Never compose in the other tab's chat. The fresh path below opens this tab's own chat.
+                        log(f"{exc}. Opening its own chat.")
+                        self.cid, self.count, self.resync, self.preloaded = "", 0, False, False
+                        break
                     except Exception as exc:
                         err_msg = str(exc)
                         if "Execution context was destroyed" in err_msg or "navigation" in err_msg:
@@ -1297,6 +1331,10 @@ class Slot:
                     await asyncio.sleep(0.25)
                 else:
                     raise RuntimeError(f"{self.name}: could not restore the episode conversation")
+            owner = self.other_chat(self.cid)
+            if owner:
+                log(f"{self.name}: cid={self.cid} is {owner}'s chat. Opening its own chat.")
+                self.cid, self.count, self.preloaded = "", 0, False
             if not self.cid and not self.count and not self.preloaded:
                 await self.fresh()
                 await self.clean_start()
@@ -1403,6 +1441,7 @@ class Slot:
                                         elif time.monotonic() - stable_since >= 1.0:
                                             self.cid = cid
                                             self.count = max(self.count, users)
+                                            self.announce()
                                             break
                                     else:
                                         settled_cid = ""
@@ -1467,6 +1506,7 @@ class Slot:
         self.text, self.tail, self.ref = message(n, prompt), prompt[-40:], n > 1
         log(f"{self.name}: IMG-{n:02} generating")
         await self.send(output(folder, 1))
+        switches = self.switches
         deadline = time.monotonic() + float(self.cfg["generation_timeout_sec"])
         next_log = time.monotonic() + 20
         next_foreground = time.monotonic() + 45
@@ -1476,6 +1516,8 @@ class Slot:
         transient = 0
         while time.monotonic() < deadline:
             await asyncio.sleep(1)
+            if self.switches != switches:
+                raise AccountSwitched(f"{self.name}: ChatGPT ID switched during IMG-{n:02}")
             try:
                 result = await self.inspect(after=True)
                 transient = 0
@@ -1528,6 +1570,13 @@ class Slot:
         raise TimeoutError("No stable result tied to the submitted turn. Inspect tab before resuming.")
 
 
+SWITCH_PROMPT = (
+    "RATE LIMIT HIT on current ChatGPT ID. To switch account now: log out & log into another ChatGPT ID "
+    "in Brave, then type 's' + ENTER to resume immediately in fresh chats. "
+    "Or press ENTER alone to wait out the cooldown."
+)
+
+
 async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False):
     pending = [n for n in items if not valid(output(folder, n))]
     if not pending:
@@ -1538,7 +1587,12 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
     seen = {n: dhash_bits(output(folder, n)) for n in items if n not in pending}
     if len(pages) != 2 or pages[0] is pages[1]:
         raise RuntimeError("TAB-1 and TAB-2 must be distinct Brave pages")
-    slots = [Slot(p, i, cfg, ui, cooldown) for i, p in enumerate(pages, 1)]
+    # One map for both tabs keeps cid_1 != cid_2 for the whole episode.
+    episode_cids: Dict[str, str] = {}
+    slots = [Slot(p, i, cfg, ui, cooldown, episode_cids) for i, p in enumerate(pages, 1)]
+    # Only one tab asks about a rate limit. The answer applies to both tabs.
+    switch_lock = asyncio.Lock()
+    prompts = {"answered": 0, "switched": False}
 
     for slot in slots:
         slot.preloaded = preloaded
@@ -1547,21 +1601,80 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
         # The next send navigates to HOME under the shared UI lock.
         slot.cid, slot.count, slot.preloaded, slot.resync = "", 0, False, False
 
+    async def switch_account():
+        # Each tab's next send() still opens HOME and uploads IMG_01 for IMG-02..IMG-N.
+        for s in slots:
+            s.switches += 1
+            s.cid, s.count, s.resync, s.preloaded = "", 0, False, False
+        episode_cids.clear()
+        left = sum(not valid(output(folder, n)) for n in items)
+        log(f"Switching ChatGPT ID: TAB-1 and TAB-2 restart in fresh chats ({left} unsaved image(s) left)")
+        limits = []
+        for s in slots:
+            if s.page.is_closed():
+                continue  # send() opens a replacement tab
+            try:
+                await s.fresh()
+                await s.clean_start()
+            except Limited as exc:
+                limits.append((str(exc), s.name))
+            except Exception as exc:
+                # send() rechecks the composer before any upload or Send.
+                log(f"{s.name}: fresh chat check deferred ({snippet(' '.join(str(exc).split()))})")
+        # Cleared last: a tab parked in the cooldown wait resumes only after both tabs are reset.
+        cooldown.until = 0.0
+        for text, who in limits:
+            cooldown.mark(text, who)
+
+    async def offer_switch(answered):
+        async with switch_lock:
+            if prompts["answered"] != answered:
+                return prompts["switched"]  # the other tab already asked about this rate limit
+            try:
+                reply = await asyncio.to_thread(input, f"\n{SWITCH_PROMPT}\n> ")
+            except EOFError:
+                reply = ""
+            except asyncio.CancelledError:
+                # Ctrl+C: the input() thread only ends when a line arrives.
+                log("Stopping. Press ENTER once to close the prompt.")
+                raise
+            switched = reply.strip().lower() == "s"
+            if switched:
+                await switch_account()
+            else:
+                log("Waiting out the shared cooldown on the current ChatGPT ID.")
+            prompts["answered"] += 1
+            prompts["switched"] = switched
+            return switched
+
     async def produce(slot, n, retry):
         dst = output(folder, n)
         if valid(dst):
             return
         # Preserve shared rate-limit handling. Each catch-up gets one generation.
+        # An account switch restarts the image without using one of those attempts.
         waits = 0 if retry else MAX_RATE_LIMIT_WAITS_PER_ITEM
-        for attempt in range(waits + 1):
+        attempt = 0
+        while True:
+            switches = slot.switches
             try:
                 data = await slot.generate(n, items[n], folder)
                 break
             except Limited as exc:
+                if slot.switches != switches:
+                    continue  # limit text from the previous ChatGPT ID
+                answered = prompts["answered"]
                 cooldown.mark(str(exc), slot.name)
                 slot.resync = True
+                if await offer_switch(answered):
+                    continue
                 if attempt == waits:
                     raise
+                attempt += 1
+            except Exception:
+                if slot.switches == switches:
+                    raise
+                log(f"{slot.name}: IMG-{n:02} restarting in a fresh chat after the ChatGPT ID switch")
         async with save:
             dh = dhash_bits(data)
             if dh is None:
@@ -1620,6 +1733,54 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
         raise ValueError(f"Incomplete episode {folder.name}: {incomplete}")
 
 
+PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+PROFILE_PORT_SPAN = 10
+
+
+async def cdp_user_data_dirs(p, port):
+    """--user-data-dir paths of the Brave on this CDP port, or None when it cannot be read."""
+    browser = None
+    try:
+        browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=10000)
+        session = await browser.new_browser_cdp_session()
+        try:
+            args = (await session.send("Browser.getBrowserCommandLine"))["arguments"]
+        finally:
+            await session.detach()
+        return [Path(x.split("=", 1)[1].strip('"')).resolve() for x in args if x.startswith("--user-data-dir=")]
+    except Exception:
+        return None
+    finally:
+        if browser is not None:
+            with suppress(Exception):
+                await browser.close()  # disconnects only; Brave keeps running
+
+
+async def profile_port(p, cfg):
+    """--profile only: reuse the port this profile already runs on, else the first free one."""
+    profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
+    first = int(cfg["remote_debugging_port"])
+    span = range(first, first + PROFILE_PORT_SPAN)
+    candidates = list(span)
+    with suppress(OSError, ValueError, IndexError):
+        # Brave records its live CDP port in the profile folder.
+        known = int((profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()[0])
+        if known not in candidates:
+            candidates.insert(0, known)
+    free = None
+    for port in candidates:
+        if not await asyncio.to_thread(cdp_endpoint_alive, port):
+            if free is None and port in span:
+                free = port
+            continue
+        dirs = await cdp_user_data_dirs(p, port)
+        if dirs and profile in dirs:
+            return port
+    if free is None:
+        raise RuntimeError(f"No free CDP port in {first}-{first + PROFILE_PORT_SPAN - 1} for profile {profile}")
+    return free
+
+
 async def connect(p, cfg):
     port = int(cfg["remote_debugging_port"])
     profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
@@ -1652,8 +1813,10 @@ async def connect(p, cfg):
     return browser.contexts[0]
 
 
-async def live(base, plans):
+async def live(base, plans, profile=None):
     cfg = load_config()
+    if profile:
+        cfg["brave_chatgpt_profile_dir"] = f"./brave_profiles/{profile}"
     summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})"
                         for path, items in plans)
     log("=" * 80)
@@ -1675,6 +1838,9 @@ async def live(base, plans):
             if context is None:
                 from playwright.async_api import async_playwright
                 p = await stack.enter_async_context(async_playwright())
+                if profile:
+                    cfg["remote_debugging_port"] = await profile_port(p, cfg)
+                    log(f"  CDP port   : {cfg['remote_debugging_port']} (--profile {profile})")
                 context = await connect(p, cfg)
                 first = await context.new_page()
                 await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
@@ -1685,6 +1851,9 @@ async def live(base, plans):
                     # Recheck both pages after login, before any upload or send.
                     log(f"TAB-1: composer check deferred until login ({' '.join(str(exc).split())})")
                 input("TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
+                if not first.is_closed() and first.url != HOME:
+                    # Login callbacks (/?...) and old /c/... chats from another ChatGPT ID.
+                    await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
                 second = await context.new_page()
                 await second.goto(HOME, wait_until="domcontentloaded", timeout=60000)
                 pages = [first, second]
@@ -1715,7 +1884,11 @@ def main():
     parser = argparse.ArgumentParser(description="WO GALI Agent 2 " + VERSION, allow_abbrev=False)
     parser.add_argument("selector", help="43 | 41-45 | 41,43,45")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--profile", metavar="NAME",
+                        help="use ./brave_profiles/NAME on its own CDP port (default: config.json profile)")
     opt = parser.parse_args()
+    if opt.profile is not None and not PROFILE_NAME_RE.fullmatch(opt.profile):
+        parser.error("--profile NAME: letters, digits, '_', '.', '-' only (no paths)")
     base = Path.cwd()
     plans = []
     for path in discover(base, opt.selector):
@@ -1736,7 +1909,7 @@ def main():
         return
     prevent_windows_sleep(True)
     try:
-        asyncio.run(live(base, plans))
+        asyncio.run(live(base, plans, opt.profile))
     finally:
         prevent_windows_sleep(False)
 
