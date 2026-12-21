@@ -1756,28 +1756,43 @@ async def cdp_user_data_dirs(p, port):
                 await browser.close()  # disconnects only; Brave keeps running
 
 
-async def profile_port(p, cfg):
-    """--profile only: reuse the port this profile already runs on, else the first free one."""
+def profile_cdp_port(profile: Path) -> Optional[int]:
+    """CDP port of the Brave that runs this profile right now, else None.
+
+    Brave writes its port and browser id to DevToolsActivePort in the profile folder.
+    The id must match the live endpoint, so a stale file or a reused port never counts.
+    Browser.getBrowserCommandLine cannot be used: it only answers with --enable-automation.
+    """
+    try:
+        port_text, browser_path = (profile / "DevToolsActivePort").read_text(encoding="utf-8").split()[:2]
+        port = int(port_text)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as resp:
+            live_url = json.load(resp).get("webSocketDebuggerUrl", "")
+    except Exception:
+        return None
+    return port if browser_path.startswith("/devtools/browser/") and live_url.endswith(browser_path) else None
+
+
+async def profile_port(p, cfg, default_profile):
+    """--profile only: reuse the port this profile already runs on, else the first free one.
+    The config.json port stays reserved for the config.json profile."""
     profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
     first = int(cfg["remote_debugging_port"])
-    span = range(first, first + PROFILE_PORT_SPAN)
-    candidates = list(span)
-    with suppress(OSError, ValueError, IndexError):
-        # Brave records its live CDP port in the profile folder.
-        known = int((profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()[0])
-        if known not in candidates:
-            candidates.insert(0, known)
+    span = range(first if profile == default_profile else first + 1, first + PROFILE_PORT_SPAN)
+    running = await asyncio.to_thread(profile_cdp_port, profile)
+    if running:
+        return running
     free = None
-    for port in candidates:
+    for port in span:
         if not await asyncio.to_thread(cdp_endpoint_alive, port):
-            if free is None and port in span:
+            if free is None:
                 free = port
             continue
         dirs = await cdp_user_data_dirs(p, port)
         if dirs and profile in dirs:
             return port
     if free is None:
-        raise RuntimeError(f"No free CDP port in {first}-{first + PROFILE_PORT_SPAN - 1} for profile {profile}")
+        raise RuntimeError(f"No free CDP port in {span.start}-{span.stop - 1} for profile {profile}")
     return free
 
 
@@ -1815,6 +1830,7 @@ async def connect(p, cfg):
 
 async def live(base, plans, profile=None):
     cfg = load_config()
+    default_profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
     if profile:
         cfg["brave_chatgpt_profile_dir"] = f"./brave_profiles/{profile}"
     summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})"
@@ -1839,7 +1855,7 @@ async def live(base, plans, profile=None):
                 from playwright.async_api import async_playwright
                 p = await stack.enter_async_context(async_playwright())
                 if profile:
-                    cfg["remote_debugging_port"] = await profile_port(p, cfg)
+                    cfg["remote_debugging_port"] = await profile_port(p, cfg, default_profile)
                     log(f"  CDP port   : {cfg['remote_debugging_port']} (--profile {profile})")
                 context = await connect(p, cfg)
                 first = await context.new_page()
@@ -1851,8 +1867,12 @@ async def live(base, plans, profile=None):
                     # Recheck both pages after login, before any upload or send.
                     log(f"TAB-1: composer check deferred until login ({' '.join(str(exc).split())})")
                 input("TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
-                if not first.is_closed() and first.url != HOME:
-                    # Login callbacks (/?...) and old /c/... chats from another ChatGPT ID.
+                # input() blocked the event loop, so first.url can still show the URL from before login.
+                # Ask the tab itself, then send login callbacks (/?...) and old /c/... chats back to HOME.
+                current = ""
+                with suppress(Exception):
+                    current = await asyncio.wait_for(first.evaluate("() => location.href"), 10)
+                if not first.is_closed() and current != HOME:
                     await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
                 second = await context.new_page()
                 await second.goto(HOME, wait_until="domcontentloaded", timeout=60000)
