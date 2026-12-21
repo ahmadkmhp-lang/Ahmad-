@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.15 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.16 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.15"
+VERSION = "V11.16"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -570,9 +570,10 @@ DOM = r"""function inspectComposer(a) {
      const seen=new Set();
      // Carousel/filmstrip thumbnails can also pass `large` via naturalWidth.
      // Only the dominant rendered full-size image is the downloadable result.
+     // 9:16 results in the compact viewer can be narrower than 220px. Thumbnails stay excluded.
      const fullSize=im=>{
        const box=im.getBoundingClientRect();
-       return box.width>=220&&box.height>=220&&ready(im)&&!session.previous.has(im);
+       return Math.max(box.width,box.height)>=220&&Math.min(box.width,box.height)>=110&&ready(im)&&!session.previous.has(im);
      };
      const overlaySelector=modalSelector+',[data-testid*=lightbox i],[data-testid*=image-viewer i],'+
          '[class*=lightbox i],[class*=image-viewer i],[data-radix-portal],[popover]';
@@ -592,7 +593,8 @@ DOM = r"""function inspectComposer(a) {
          if(!isOverlay(r)||!clearImage(im,r))continue;
          const controls=downloads(r,im);
          if(!controls.length)continue;
-         if(visible('img',r).filter(fullSize).length!==1||controls.length!==1)
+         // A blurred or faded backdrop copy of the image is never a second result.
+         if(visible('img',r).filter(x=>fullSize(x)&&clearImage(x,r)).length!==1||controls.length!==1)
            return fail('Ambiguous image viewer or Download action');
          seen.add(controls[0]);
          break;
@@ -606,7 +608,7 @@ DOM = r"""function inspectComposer(a) {
      const found=Array.from(new Set(visible(overlaySelector).concat(
          Array.from(document.body.children).filter(e=>shown(e)&&isOverlay(e))))).filter(r=>!r.contains(main));
      const roots=found.filter(r=>!found.some(o=>o!==r&&o.contains(r)));
-     const big=visible('img').filter(fullSize);
+     const big=visible('img').filter(x=>fullSize(x)&&clearImage(x,document.body));
      if(big.length===1&&hostOf(big[0])){
        const controls=Array.from(new Set(roots.flatMap(r=>downloads(r,big[0]))))
            .filter(b=>!(session.controls&&session.controls.has(b)));
@@ -1595,6 +1597,16 @@ class Slot:
                 if viewer:
                     with suppress(Exception):
                         await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.2)
+                    # The new viewer can ignore Escape. Left open, it stops the next image
+                    # with "Image or page changed before Download".
+                    with suppress(Exception):
+                        close_button = self.page.locator(
+                            'button[aria-label="Close viewer"]:visible, '
+                            '[role=dialog] button[aria-label*="close" i]:visible').first
+                        if await close_button.is_visible():
+                            await close_button.click(timeout=3000)
+                            await asyncio.sleep(0.2)
         with tempfile.TemporaryDirectory(dir=folder) as work:
             tmp = Path(work) / "image.part"
             try:
