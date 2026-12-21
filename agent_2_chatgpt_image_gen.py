@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.14 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.15 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.14"
+VERSION = "V11.15"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -525,15 +525,37 @@ DOM = r"""function inspectComposer(a) {
      return true;
    };
    // Only explicit image Download actions. Never infer an action from screen position.
-   const downloads=r=>visible('button,[role=button]',r).filter(b=>{
+   const controlSelector='button,[role=button],a[download],a[aria-label],a[title]';
+   const refText=(b,k)=>(b.getAttribute(k)||'').split(/\s+/).filter(Boolean)
+       .map(id=>((b.getRootNode().getElementById?.(id))||document.getElementById(id))?.textContent||'').join(' ');
+   // An <a download> also counts when it points at the result image, a blob or oaiusercontent.
+   const fileLink=(b,im)=>{
+     if(b.tagName!=='A'||!b.hasAttribute('download'))return false;
+     const href=String(b.href||'');
+     return /^blob:/i.test(href)||/oaiusercontent\./i.test(href)||(!!im&&!!href&&href===(im.currentSrc||im.src));
+   };
+   const downloads=(r,im)=>visible(controlSelector,r).filter(b=>{
      const info=[label(b),b.id,b.getAttribute('data-tooltip'),b.getAttribute('data-action'),
-       b.getAttribute('data-tooltip-content'),b.getAttribute('aria-description')]
+       b.getAttribute('data-tooltip-content'),b.getAttribute('aria-description'),
+       refText(b,'aria-labelledby'),refText(b,'aria-describedby'),
+       b.tagName==='A'?b.getAttribute('download')||'':'']
        .concat(all('svg title,svg[aria-label],use',b).map(e=>e.textContent||e.getAttribute('aria-label')||e.getAttribute('href')))
        .join(' ').toLowerCase();
-     return enabled(b)&&/(?:^|[^a-z])download(?:$|[^a-z])|डाउनलोड/.test(info)&&
-       !/download[-_ ]all|download[-_ ]app|share|copy|preview|thumbnail|low[-_ ]res/.test(info)
+     return enabled(b)&&(/(?:^|[^a-z])(?:download|save image|save to device|save photo)(?:$|[^a-z])|डाउनलोड/.test(info)||fileLink(b,im))&&
+       !/download[-_ ]all|download[-_ ]app|save to library|save reference|share|copy|preview|thumbnail|low[-_ ]res|edit|comment|shop/.test(info)
        && !b.closest(excludedResult);
    });
+   // Compact list of visible control labels for the "no Download button" error.
+   const labelsIn=roots=>{
+     const names=[];
+     for(const r of roots)for(const b of visible(controlSelector,r)){
+       const name=String(b.getAttribute('aria-label')||refText(b,'aria-labelledby')||b.getAttribute('title')||b.innerText||
+           b.getAttribute('data-testid')||b.getAttribute('download')||'').replace(/\s+/g,' ').trim().slice(0,28);
+       const entry=(b.tagName==='A'?'a:':'')+(name||'?');
+       if(!names.includes(entry))names.push(entry);
+     }
+     return names.slice(0,14).join(' | ')+(names.length>14?' | +'+(names.length-14)+' more':'');
+   };
    const mark=b=>{
      for(const old of all('[data-wg-download]'))old.removeAttribute('data-wg-download');
      b.setAttribute('data-wg-download','active');
@@ -552,14 +574,23 @@ DOM = r"""function inspectComposer(a) {
        const box=im.getBoundingClientRect();
        return box.width>=220&&box.height>=220&&ready(im)&&!session.previous.has(im);
      };
+     const overlaySelector=modalSelector+',[data-testid*=lightbox i],[data-testid*=image-viewer i],'+
+         '[class*=lightbox i],[class*=image-viewer i],[data-radix-portal],[popover]';
+     const isOverlay=r=>{
+       if(r.matches(overlaySelector))return true;
+       const box=r.getBoundingClientRect();
+       return getComputedStyle(r).position==='fixed'&&box.width>=innerWidth*0.55&&box.height>=innerHeight*0.55;
+     };
+     // Only the image itself must be clear. A shimmer elsewhere in the viewer does not block it.
+     const hostOf=im=>{
+       for(let r=im.parentElement;r&&r!==document.body&&!r.matches('main');r=r.parentElement)
+         if(isOverlay(r)&&clearImage(im,r))return r;
+       return null;
+     };
      for(const im of visible('img').filter(fullSize)){
        for(let r=im.parentElement;r&&r!==document.body&&!r.matches('main');r=r.parentElement){
-         const box=r.getBoundingClientRect();
-         const overlay=r.matches(modalSelector+',[data-testid*=lightbox i],[data-testid*=image-viewer i],'+
-             '[class*=lightbox i],[class*=image-viewer i],[data-radix-portal],[popover]')||
-             (getComputedStyle(r).position==='fixed'&&box.width>=innerWidth*0.55&&box.height>=innerHeight*0.55);
-         if(!overlay||!clearImage(im,r.parentElement)||visible(progress,r).length)continue;
-         const controls=downloads(r);
+         if(!isOverlay(r)||!clearImage(im,r))continue;
+         const controls=downloads(r,im);
          if(!controls.length)continue;
          if(visible('img',r).filter(fullSize).length!==1||controls.length!==1)
            return fail('Ambiguous image viewer or Download action');
@@ -568,7 +599,21 @@ DOM = r"""function inspectComposer(a) {
        }
      }
      if(seen.size>1)return fail('Multiple image viewers');
-     return seen.size===1?mark(Array.from(seen)[0]):waiting;
+     if(seen.size===1)return mark(Array.from(seen)[0]);
+     // The Download action can sit in a separate viewer toolbar (another portal or overlay).
+     // Accept it only while exactly one full-size result is visible inside a viewer, and
+     // only controls that appeared after the viewer opened.
+     const found=Array.from(new Set(visible(overlaySelector).concat(
+         Array.from(document.body.children).filter(e=>shown(e)&&isOverlay(e))))).filter(r=>!r.contains(main));
+     const roots=found.filter(r=>!found.some(o=>o!==r&&o.contains(r)));
+     const big=visible('img').filter(fullSize);
+     if(big.length===1&&hostOf(big[0])){
+       const controls=Array.from(new Set(roots.flatMap(r=>downloads(r,big[0]))))
+           .filter(b=>!(session.controls&&session.controls.has(b)));
+       if(controls.length>1)return fail('Ambiguous image viewer or Download action');
+       if(controls.length===1)return mark(controls[0]);
+     }
+     return Object.assign({viewerLabels:labelsIn(roots)},waiting);
    }
    const user=users.at(-1);
    const replies=user?answers.filter(e=>user.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING):[];
@@ -629,8 +674,6 @@ DOM = r"""function inspectComposer(a) {
    if(images.length>1)return fail('Multiple result images');
    if(!images.length)return status;
    const im=images[0];
-   const owner=im.closest('article, [data-testid^="conversation-turn-"], section') ||
-       im.parentElement?.parentElement || main;
    if(!ready(im)||!clearImage(im,main)||visible(progress,main).some(afterUser))return status;
    if(im.closest('[data-testid*=multigen i],[data-testid*=paragen i]'))
        return fail('Multiple variations offered');
@@ -644,12 +687,26 @@ DOM = r"""function inspectComposer(a) {
    const key=im.__wgResultId+'|'+im.naturalWidth+'x'+im.naturalHeight;
    if(a.op==='download'||a.op==='openViewer'){
      if(key!==a.key||dialogs.length)return fail('Image or page changed before Download');
-     const buttonsHere=downloads(owner).filter(b=>main.contains(b)&&afterUser(b));
+     // The image card that holds this result's actions: walk up from the image inside main,
+     // stopping before an ancestor that contains the user turn or a second large image.
+     const cardOf=e=>{
+       let card=null;
+       for(let n=e.parentElement;n&&n!==main&&main.contains(n);n=n.parentElement){
+         if(n.contains(user)||visible('img',n).filter(large).length>1)break;
+         card=n;
+         if(downloads(n,e).length)break;
+       }
+       return card||e.parentElement||main;
+     };
+     const owner=(replies.length&&im.closest('article, [data-testid^="conversation-turn-"], section'))||cardOf(im);
+     const buttonsHere=downloads(owner,im).filter(b=>main.contains(b)&&afterUser(b));
      if(buttonsHere.length>1)return fail('Ambiguous Download buttons');
      if(buttonsHere.length===1)return mark(buttonsHere[0]);
-     if(a.op==='download')return {button:false};
-     window.__wgViewer={cid,key,turn:a.count,previous:new Set(visible('img').filter(large))};
-     return {viewer:true};
+     const ownerLabels=labelsIn([owner]);
+     if(a.op==='download')return {button:false,ownerLabels};
+     window.__wgViewer={cid,key,turn:a.count,previous:new Set(visible('img').filter(large)),
+                        controls:new Set(visible(controlSelector))};
+     return {viewer:true,ownerLabels};
    }
    for(const el of all('[data-wg-result=active]'))if(el!==im)el.removeAttribute('data-wg-result');
    im.setAttribute('data-wg-result','active');
@@ -839,7 +896,7 @@ DOM = r"""function inspectComposer(a) {
    return s;
  };
  // Read every representation, not just the node that originally received focus.
- const normalize=s=>String(s||'').replace(/\u00a0/g,' ').replace(/\r\n?/g,'\n');
+ const normalize=s=>String(s||'').replace(/[\u200b\u200c\u200d\ufeff]/g,'').replace(/\u00a0/g,' ').replace(/\r\n?/g,'\n');
  const cleanLines=s=>normalize(s).replace(/\n+$/,'');
  const expected=cleanLines(a.text);
  const tail=normalize(a.tail);
@@ -966,6 +1023,21 @@ DOM = r"""function inspectComposer(a) {
    const good=live&&within(root,live)&&interactive(live);
    return {focused:!!good,source:good?tag(live):'none'};
  }
+ if(a.op==='clearDraft'){
+   // clear_draft() fallback. Scoped to the primary editor, never the page.
+   ed.focus({preventScroll:true});
+   if(area){
+     const set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
+     set.call(ed,'');
+     ed.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));
+     return {cleared:true};
+   }
+   const live=active();
+   if(!live||!within(ed,live))return {cleared:false};
+   document.execCommand('selectAll',false);
+   document.execCommand('delete',false);
+   return {cleared:true};
+ }
  if(a.op==='paste'){
    const before=signature(rightmost);
    try{
@@ -1020,7 +1092,21 @@ DOM = r"""function inspectComposer(a) {
    setTimeout(()=>window.removeEventListener('click',guard,true),10000);
    return {locatorSend:true};
  }
- const hasDraft=entries.some(r=>r.usable&&!r.kind.startsWith('root-')&&r.value.trim());
+ // A draft is only text the user can edit in the primary editor. Placeholder and
+ // aria-hidden nodes, and text in wrapper holders, never count.
+ const typed=e=>{
+   if(e.tagName==='TEXTAREA')return e.value;
+   const copy=e.cloneNode(true);
+   for(const n of all('[aria-hidden=true],.placeholder,[data-placeholder]',copy)){
+     const hint=(n.getAttribute('data-placeholder')||'').trim(), text=(n.textContent||'').trim();
+     if(n.matches('[aria-hidden=true],.placeholder')||!text||text===hint)n.remove();
+   }
+   return read(copy);
+ };
+ const draft=cleanLines(typed(ed));
+ const hasDraft=!!draft.trim();
+ const draftSource=tag(ed)+(area?'/value':'/tree');
+ const draftPreview=draft.replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim().slice(0,40);
  let removable=remove;
  if(a.op==='cleanup'){
    for(const el of deep('[data-wg-remove]'))el.removeAttribute('data-wg-remove');
@@ -1028,7 +1114,7 @@ DOM = r"""function inspectComposer(a) {
    for(const b of removable)b.setAttribute('data-wg-remove','yes');
  }
  return {editor:true,editorTag,editorId,empty,ready,exact,attached,busy,hasDraft,notice:alerts,dialogText,
-         length:value.length,source,sizes,remove:removable.length};
+         length:value.length,source,sizes,remove:removable.length,draftSource,draftPreview};
 }"""
 
 
@@ -1196,12 +1282,22 @@ class Slot:
     async def clear_draft(self, bound):
         # Reuse the same scoped keyboard and focus checks as prompt insertion.
         await self.native_paste(bound, clear_only=True)
-        for _ in range(12):
-            await asyncio.sleep(0.15)
-            state = await self.inspect()
-            if state.get("editor") and not state.get("hasDraft"):
-                return
-        raise RuntimeError(f"{self.name}: restored draft did not clear")
+        state = {}
+        for round_no in range(2):
+            for _ in range(12):
+                await asyncio.sleep(0.15)
+                state = await self.inspect()
+                if state.get("editor") and not state.get("hasDraft"):
+                    return
+            if round_no == 0:
+                # Ctrl+A + Backspace left text: press Delete, then clear the same editor in the DOM.
+                await self.foreground(bound)
+                if (await self.inspect("focused")).get("focused"):
+                    await self.page.keyboard.press("Delete")
+                await self.inspect("clearDraft")
+        raise RuntimeError(f"{self.name}: restored draft did not clear "
+                           f"(source={state.get('draftSource') or state.get('source', '-')}, "
+                           f"left={state.get('draftPreview', '')!r})")
 
     async def clear_composer(self, bound):
         await self.foreground(bound)
@@ -1462,17 +1558,22 @@ class Slot:
         async with self.lock:
             await self.page.bring_to_front()
             target = self.page.locator('[data-wg-result=active]')
+            # Tall 9:16 results can start below the fold. Their action bar mounts on hover.
+            await target.scroll_into_view_if_needed(timeout=6000)
             await target.hover(timeout=6000)
             key = result["key"]
             viewer = False
+            owner_labels = ""
             try:
                 for _ in range(6):
                     await asyncio.sleep(0.25)
                     action = await self.inspect("download", True, key=key)
                     if action.get("button"):
                         break
+                    owner_labels = action.get("ownerLabels", owner_labels)
                 else:
                     action = await self.inspect("openViewer", True, key=key)
+                    owner_labels = action.get("ownerLabels", owner_labels)
                     if action.get("viewer"):
                         await target.click(timeout=5000)
                         viewer = True
@@ -1482,7 +1583,9 @@ class Slot:
                             if action.get("button"):
                                 break
                 if not action.get("button"):
-                    raise RuntimeError("No confirmed official Download button for this image. Nothing saved.")
+                    raise RuntimeError("No confirmed official Download button for this image. Nothing saved. "
+                                       f"Visible controls: owner=[{owner_labels or '-'}] "
+                                       f"viewer=[{action.get('viewerLabels') or '-'}]")
                 control = self.page.locator('[data-wg-download=active]')
                 log(f"{self.name}: clicking official Download ({'viewer' if viewer else 'hover'})")
                 async with self.page.expect_download(timeout=30000) as event:
@@ -1702,7 +1805,7 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
                     # send() re-syncs slot.count from the actual DOM user turns.
                     slot.resync = True
                 reason = " ".join(str(exc).split())
-                if "expected cid=" not in reason:
+                if "expected cid=" not in reason and "Visible controls:" not in reason:
                     reason = snippet(reason)
                 log(f"{slot.name}: IMG-{n:02} failed ({type(exc).__name__}) {reason}")
 
