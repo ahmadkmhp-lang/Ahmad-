@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.13 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.16 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-VERSION = "V11.13"
+VERSION = "V11.16"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -525,15 +525,37 @@ DOM = r"""function inspectComposer(a) {
      return true;
    };
    // Only explicit image Download actions. Never infer an action from screen position.
-   const downloads=r=>visible('button,[role=button]',r).filter(b=>{
+   const controlSelector='button,[role=button],a[download],a[aria-label],a[title]';
+   const refText=(b,k)=>(b.getAttribute(k)||'').split(/\s+/).filter(Boolean)
+       .map(id=>((b.getRootNode().getElementById?.(id))||document.getElementById(id))?.textContent||'').join(' ');
+   // An <a download> also counts when it points at the result image, a blob or oaiusercontent.
+   const fileLink=(b,im)=>{
+     if(b.tagName!=='A'||!b.hasAttribute('download'))return false;
+     const href=String(b.href||'');
+     return /^blob:/i.test(href)||/oaiusercontent\./i.test(href)||(!!im&&!!href&&href===(im.currentSrc||im.src));
+   };
+   const downloads=(r,im)=>visible(controlSelector,r).filter(b=>{
      const info=[label(b),b.id,b.getAttribute('data-tooltip'),b.getAttribute('data-action'),
-       b.getAttribute('data-tooltip-content'),b.getAttribute('aria-description')]
+       b.getAttribute('data-tooltip-content'),b.getAttribute('aria-description'),
+       refText(b,'aria-labelledby'),refText(b,'aria-describedby'),
+       b.tagName==='A'?b.getAttribute('download')||'':'']
        .concat(all('svg title,svg[aria-label],use',b).map(e=>e.textContent||e.getAttribute('aria-label')||e.getAttribute('href')))
        .join(' ').toLowerCase();
-     return enabled(b)&&/(?:^|[^a-z])download(?:$|[^a-z])|डाउनलोड/.test(info)&&
-       !/download[-_ ]all|download[-_ ]app|share|copy|preview|thumbnail|low[-_ ]res/.test(info)
+     return enabled(b)&&(/(?:^|[^a-z])(?:download|save image|save to device|save photo)(?:$|[^a-z])|डाउनलोड/.test(info)||fileLink(b,im))&&
+       !/download[-_ ]all|download[-_ ]app|save to library|save reference|share|copy|preview|thumbnail|low[-_ ]res|edit|comment|shop/.test(info)
        && !b.closest(excludedResult);
    });
+   // Compact list of visible control labels for the "no Download button" error.
+   const labelsIn=roots=>{
+     const names=[];
+     for(const r of roots)for(const b of visible(controlSelector,r)){
+       const name=String(b.getAttribute('aria-label')||refText(b,'aria-labelledby')||b.getAttribute('title')||b.innerText||
+           b.getAttribute('data-testid')||b.getAttribute('download')||'').replace(/\s+/g,' ').trim().slice(0,28);
+       const entry=(b.tagName==='A'?'a:':'')+(name||'?');
+       if(!names.includes(entry))names.push(entry);
+     }
+     return names.slice(0,14).join(' | ')+(names.length>14?' | +'+(names.length-14)+' more':'');
+   };
    const mark=b=>{
      for(const old of all('[data-wg-download]'))old.removeAttribute('data-wg-download');
      b.setAttribute('data-wg-download','active');
@@ -548,27 +570,52 @@ DOM = r"""function inspectComposer(a) {
      const seen=new Set();
      // Carousel/filmstrip thumbnails can also pass `large` via naturalWidth.
      // Only the dominant rendered full-size image is the downloadable result.
+     // 9:16 results in the compact viewer can be narrower than 220px. Thumbnails stay excluded.
      const fullSize=im=>{
        const box=im.getBoundingClientRect();
-       return box.width>=220&&box.height>=220&&ready(im)&&!session.previous.has(im);
+       return Math.max(box.width,box.height)>=220&&Math.min(box.width,box.height)>=110&&ready(im)&&!session.previous.has(im);
+     };
+     const overlaySelector=modalSelector+',[data-testid*=lightbox i],[data-testid*=image-viewer i],'+
+         '[class*=lightbox i],[class*=image-viewer i],[data-radix-portal],[popover]';
+     const isOverlay=r=>{
+       if(r.matches(overlaySelector))return true;
+       const box=r.getBoundingClientRect();
+       return getComputedStyle(r).position==='fixed'&&box.width>=innerWidth*0.55&&box.height>=innerHeight*0.55;
+     };
+     // Only the image itself must be clear. A shimmer elsewhere in the viewer does not block it.
+     const hostOf=im=>{
+       for(let r=im.parentElement;r&&r!==document.body&&!r.matches('main');r=r.parentElement)
+         if(isOverlay(r)&&clearImage(im,r))return r;
+       return null;
      };
      for(const im of visible('img').filter(fullSize)){
        for(let r=im.parentElement;r&&r!==document.body&&!r.matches('main');r=r.parentElement){
-         const box=r.getBoundingClientRect();
-         const overlay=r.matches(modalSelector+',[data-testid*=lightbox i],[data-testid*=image-viewer i],'+
-             '[class*=lightbox i],[class*=image-viewer i],[data-radix-portal],[popover]')||
-             (getComputedStyle(r).position==='fixed'&&box.width>=innerWidth*0.55&&box.height>=innerHeight*0.55);
-         if(!overlay||!clearImage(im,r.parentElement)||visible(progress,r).length)continue;
-         const controls=downloads(r);
+         if(!isOverlay(r)||!clearImage(im,r))continue;
+         const controls=downloads(r,im);
          if(!controls.length)continue;
-         if(visible('img',r).filter(fullSize).length!==1||controls.length!==1)
+         // A blurred or faded backdrop copy of the image is never a second result.
+         if(visible('img',r).filter(x=>fullSize(x)&&clearImage(x,r)).length!==1||controls.length!==1)
            return fail('Ambiguous image viewer or Download action');
          seen.add(controls[0]);
          break;
        }
      }
      if(seen.size>1)return fail('Multiple image viewers');
-     return seen.size===1?mark(Array.from(seen)[0]):waiting;
+     if(seen.size===1)return mark(Array.from(seen)[0]);
+     // The Download action can sit in a separate viewer toolbar (another portal or overlay).
+     // Accept it only while exactly one full-size result is visible inside a viewer, and
+     // only controls that appeared after the viewer opened.
+     const found=Array.from(new Set(visible(overlaySelector).concat(
+         Array.from(document.body.children).filter(e=>shown(e)&&isOverlay(e))))).filter(r=>!r.contains(main));
+     const roots=found.filter(r=>!found.some(o=>o!==r&&o.contains(r)));
+     const big=visible('img').filter(x=>fullSize(x)&&clearImage(x,document.body));
+     if(big.length===1&&hostOf(big[0])){
+       const controls=Array.from(new Set(roots.flatMap(r=>downloads(r,big[0]))))
+           .filter(b=>!(session.controls&&session.controls.has(b)));
+       if(controls.length>1)return fail('Ambiguous image viewer or Download action');
+       if(controls.length===1)return mark(controls[0]);
+     }
+     return Object.assign({viewerLabels:labelsIn(roots)},waiting);
    }
    const user=users.at(-1);
    const replies=user?answers.filter(e=>user.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING):[];
@@ -629,8 +676,6 @@ DOM = r"""function inspectComposer(a) {
    if(images.length>1)return fail('Multiple result images');
    if(!images.length)return status;
    const im=images[0];
-   const owner=im.closest('article, [data-testid^="conversation-turn-"], section') ||
-       im.parentElement?.parentElement || main;
    if(!ready(im)||!clearImage(im,main)||visible(progress,main).some(afterUser))return status;
    if(im.closest('[data-testid*=multigen i],[data-testid*=paragen i]'))
        return fail('Multiple variations offered');
@@ -644,12 +689,26 @@ DOM = r"""function inspectComposer(a) {
    const key=im.__wgResultId+'|'+im.naturalWidth+'x'+im.naturalHeight;
    if(a.op==='download'||a.op==='openViewer'){
      if(key!==a.key||dialogs.length)return fail('Image or page changed before Download');
-     const buttonsHere=downloads(owner).filter(b=>main.contains(b)&&afterUser(b));
+     // The image card that holds this result's actions: walk up from the image inside main,
+     // stopping before an ancestor that contains the user turn or a second large image.
+     const cardOf=e=>{
+       let card=null;
+       for(let n=e.parentElement;n&&n!==main&&main.contains(n);n=n.parentElement){
+         if(n.contains(user)||visible('img',n).filter(large).length>1)break;
+         card=n;
+         if(downloads(n,e).length)break;
+       }
+       return card||e.parentElement||main;
+     };
+     const owner=(replies.length&&im.closest('article, [data-testid^="conversation-turn-"], section'))||cardOf(im);
+     const buttonsHere=downloads(owner,im).filter(b=>main.contains(b)&&afterUser(b));
      if(buttonsHere.length>1)return fail('Ambiguous Download buttons');
      if(buttonsHere.length===1)return mark(buttonsHere[0]);
-     if(a.op==='download')return {button:false};
-     window.__wgViewer={cid,key,turn:a.count,previous:new Set(visible('img').filter(large))};
-     return {viewer:true};
+     const ownerLabels=labelsIn([owner]);
+     if(a.op==='download')return {button:false,ownerLabels};
+     window.__wgViewer={cid,key,turn:a.count,previous:new Set(visible('img').filter(large)),
+                        controls:new Set(visible(controlSelector))};
+     return {viewer:true,ownerLabels};
    }
    for(const el of all('[data-wg-result=active]'))if(el!==im)el.removeAttribute('data-wg-result');
    im.setAttribute('data-wg-result','active');
@@ -839,7 +898,7 @@ DOM = r"""function inspectComposer(a) {
    return s;
  };
  // Read every representation, not just the node that originally received focus.
- const normalize=s=>String(s||'').replace(/\u00a0/g,' ').replace(/\r\n?/g,'\n');
+ const normalize=s=>String(s||'').replace(/[\u200b\u200c\u200d\ufeff]/g,'').replace(/\u00a0/g,' ').replace(/\r\n?/g,'\n');
  const cleanLines=s=>normalize(s).replace(/\n+$/,'');
  const expected=cleanLines(a.text);
  const tail=normalize(a.tail);
@@ -966,6 +1025,21 @@ DOM = r"""function inspectComposer(a) {
    const good=live&&within(root,live)&&interactive(live);
    return {focused:!!good,source:good?tag(live):'none'};
  }
+ if(a.op==='clearDraft'){
+   // clear_draft() fallback. Scoped to the primary editor, never the page.
+   ed.focus({preventScroll:true});
+   if(area){
+     const set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
+     set.call(ed,'');
+     ed.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));
+     return {cleared:true};
+   }
+   const live=active();
+   if(!live||!within(ed,live))return {cleared:false};
+   document.execCommand('selectAll',false);
+   document.execCommand('delete',false);
+   return {cleared:true};
+ }
  if(a.op==='paste'){
    const before=signature(rightmost);
    try{
@@ -1020,7 +1094,21 @@ DOM = r"""function inspectComposer(a) {
    setTimeout(()=>window.removeEventListener('click',guard,true),10000);
    return {locatorSend:true};
  }
- const hasDraft=entries.some(r=>r.usable&&!r.kind.startsWith('root-')&&r.value.trim());
+ // A draft is only text the user can edit in the primary editor. Placeholder and
+ // aria-hidden nodes, and text in wrapper holders, never count.
+ const typed=e=>{
+   if(e.tagName==='TEXTAREA')return e.value;
+   const copy=e.cloneNode(true);
+   for(const n of all('[aria-hidden=true],.placeholder,[data-placeholder]',copy)){
+     const hint=(n.getAttribute('data-placeholder')||'').trim(), text=(n.textContent||'').trim();
+     if(n.matches('[aria-hidden=true],.placeholder')||!text||text===hint)n.remove();
+   }
+   return read(copy);
+ };
+ const draft=cleanLines(typed(ed));
+ const hasDraft=!!draft.trim();
+ const draftSource=tag(ed)+(area?'/value':'/tree');
+ const draftPreview=draft.replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim().slice(0,40);
  let removable=remove;
  if(a.op==='cleanup'){
    for(const el of deep('[data-wg-remove]'))el.removeAttribute('data-wg-remove');
@@ -1028,7 +1116,7 @@ DOM = r"""function inspectComposer(a) {
    for(const b of removable)b.setAttribute('data-wg-remove','yes');
  }
  return {editor:true,editorTag,editorId,empty,ready,exact,attached,busy,hasDraft,notice:alerts,dialogText,
-         length:value.length,source,sizes,remove:removable.length};
+         length:value.length,source,sizes,remove:removable.length,draftSource,draftPreview};
 }"""
 
 
@@ -1040,19 +1128,41 @@ class Limited(Exception):
     """Explicit rate-limit response."""
 
 
+class SameChat(RuntimeError):
+    """This tab landed on the conversation the other tab owns."""
+
+
+class AccountSwitched(RuntimeError):
+    """The user switched ChatGPT ID while this tab was working."""
+
+
 class Slot:
-    def __init__(self, page, number, cfg, lock, cooldown):
+    def __init__(self, page, number, cfg, lock, cooldown, episode_cids=None):
         self.page = page
         self.name = f"TAB-{number}"
         self.cfg = cfg
         self.lock = lock
         self.cooldown = cooldown
+        # Shared by both tabs of one episode: slot.name -> that tab's own chat id.
+        self.episode_cids: Dict[str, str] = {} if episode_cids is None else episode_cids
+        self.announced = ""
+        self.switches = 0
         self.cid = ""
         self.count = 0
         self.anchor_name = ""
         self.text, self.tail, self.ref = "", "", False
         self.preloaded = False
         self.resync = False
+
+    def other_chat(self, cid):
+        """Name of the other tab when cid is its active chat, else ''."""
+        return next((name for name, other in self.episode_cids.items()
+                     if cid and name != self.name and other == cid), "")
+
+    def announce(self):
+        if self.cid and self.cid != self.announced:
+            self.announced = self.cid
+            log(f"{self.name}: own chat locked cid={self.cid}")
 
     async def inspect(self, op="state", after=False, **kwargs):
         args = dict(op=op, id=self.cid, count=self.count, after=after,
@@ -1061,7 +1171,13 @@ class Slot:
         if state.get("error"):
             raise RuntimeError(state["error"])
         if after and state.get("cid") and (state.get("matched") is True or op == "sync"):
+            owner = self.other_chat(state["cid"])
+            if owner:
+                raise SameChat(f"{self.name}: landed on {owner}'s chat cid={state['cid']}")
             self.cid = state["cid"]
+            self.episode_cids[self.name] = self.cid
+            if state.get("matched") is True and self.count == 1:
+                self.announce()
         notice = state.get("notice", "")
         dialog_text = state.get("dialogText", "")
         if RATE_LIMIT_DIALOG_RE.search(dialog_text):
@@ -1076,6 +1192,7 @@ class Slot:
 
     async def fresh(self):
         self.cid, self.count = "", 0
+        self.episode_cids.pop(self.name, None)
         await self.page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
 
     async def upload(self, anchor):
@@ -1167,12 +1284,22 @@ class Slot:
     async def clear_draft(self, bound):
         # Reuse the same scoped keyboard and focus checks as prompt insertion.
         await self.native_paste(bound, clear_only=True)
-        for _ in range(12):
-            await asyncio.sleep(0.15)
-            state = await self.inspect()
-            if state.get("editor") and not state.get("hasDraft"):
-                return
-        raise RuntimeError(f"{self.name}: restored draft did not clear")
+        state = {}
+        for round_no in range(2):
+            for _ in range(12):
+                await asyncio.sleep(0.15)
+                state = await self.inspect()
+                if state.get("editor") and not state.get("hasDraft"):
+                    return
+            if round_no == 0:
+                # Ctrl+A + Backspace left text: press Delete, then clear the same editor in the DOM.
+                await self.foreground(bound)
+                if (await self.inspect("focused")).get("focused"):
+                    await self.page.keyboard.press("Delete")
+                await self.inspect("clearDraft")
+        raise RuntimeError(f"{self.name}: restored draft did not clear "
+                           f"(source={state.get('draftSource') or state.get('source', '-')}, "
+                           f"left={state.get('draftPreview', '')!r})")
 
     async def clear_composer(self, bound):
         await self.foreground(bound)
@@ -1276,6 +1403,11 @@ class Slot:
                     try:
                         current = await self.inspect("sync", after=True)
                         transient_until = 0.0
+                    except SameChat as exc:
+                        # Never compose in the other tab's chat. The fresh path below opens this tab's own chat.
+                        log(f"{exc}. Opening its own chat.")
+                        self.cid, self.count, self.resync, self.preloaded = "", 0, False, False
+                        break
                     except Exception as exc:
                         err_msg = str(exc)
                         if "Execution context was destroyed" in err_msg or "navigation" in err_msg:
@@ -1297,6 +1429,10 @@ class Slot:
                     await asyncio.sleep(0.25)
                 else:
                     raise RuntimeError(f"{self.name}: could not restore the episode conversation")
+            owner = self.other_chat(self.cid)
+            if owner:
+                log(f"{self.name}: cid={self.cid} is {owner}'s chat. Opening its own chat.")
+                self.cid, self.count, self.preloaded = "", 0, False
             if not self.cid and not self.count and not self.preloaded:
                 await self.fresh()
                 await self.clean_start()
@@ -1403,6 +1539,7 @@ class Slot:
                                         elif time.monotonic() - stable_since >= 1.0:
                                             self.cid = cid
                                             self.count = max(self.count, users)
+                                            self.announce()
                                             break
                                     else:
                                         settled_cid = ""
@@ -1423,17 +1560,22 @@ class Slot:
         async with self.lock:
             await self.page.bring_to_front()
             target = self.page.locator('[data-wg-result=active]')
+            # Tall 9:16 results can start below the fold. Their action bar mounts on hover.
+            await target.scroll_into_view_if_needed(timeout=6000)
             await target.hover(timeout=6000)
             key = result["key"]
             viewer = False
+            owner_labels = ""
             try:
                 for _ in range(6):
                     await asyncio.sleep(0.25)
                     action = await self.inspect("download", True, key=key)
                     if action.get("button"):
                         break
+                    owner_labels = action.get("ownerLabels", owner_labels)
                 else:
                     action = await self.inspect("openViewer", True, key=key)
+                    owner_labels = action.get("ownerLabels", owner_labels)
                     if action.get("viewer"):
                         await target.click(timeout=5000)
                         viewer = True
@@ -1443,7 +1585,9 @@ class Slot:
                             if action.get("button"):
                                 break
                 if not action.get("button"):
-                    raise RuntimeError("No confirmed official Download button for this image. Nothing saved.")
+                    raise RuntimeError("No confirmed official Download button for this image. Nothing saved. "
+                                       f"Visible controls: owner=[{owner_labels or '-'}] "
+                                       f"viewer=[{action.get('viewerLabels') or '-'}]")
                 control = self.page.locator('[data-wg-download=active]')
                 log(f"{self.name}: clicking official Download ({'viewer' if viewer else 'hover'})")
                 async with self.page.expect_download(timeout=30000) as event:
@@ -1453,6 +1597,16 @@ class Slot:
                 if viewer:
                     with suppress(Exception):
                         await self.page.keyboard.press("Escape")
+                    await asyncio.sleep(0.2)
+                    # The new viewer can ignore Escape. Left open, it stops the next image
+                    # with "Image or page changed before Download".
+                    with suppress(Exception):
+                        close_button = self.page.locator(
+                            'button[aria-label="Close viewer"]:visible, '
+                            '[role=dialog] button[aria-label*="close" i]:visible').first
+                        if await close_button.is_visible():
+                            await close_button.click(timeout=3000)
+                            await asyncio.sleep(0.2)
         with tempfile.TemporaryDirectory(dir=folder) as work:
             tmp = Path(work) / "image.part"
             try:
@@ -1467,6 +1621,7 @@ class Slot:
         self.text, self.tail, self.ref = message(n, prompt), prompt[-40:], n > 1
         log(f"{self.name}: IMG-{n:02} generating")
         await self.send(output(folder, 1))
+        switches = self.switches
         deadline = time.monotonic() + float(self.cfg["generation_timeout_sec"])
         next_log = time.monotonic() + 20
         next_foreground = time.monotonic() + 45
@@ -1476,6 +1631,8 @@ class Slot:
         transient = 0
         while time.monotonic() < deadline:
             await asyncio.sleep(1)
+            if self.switches != switches:
+                raise AccountSwitched(f"{self.name}: ChatGPT ID switched during IMG-{n:02}")
             try:
                 result = await self.inspect(after=True)
                 transient = 0
@@ -1528,6 +1685,13 @@ class Slot:
         raise TimeoutError("No stable result tied to the submitted turn. Inspect tab before resuming.")
 
 
+SWITCH_PROMPT = (
+    "RATE LIMIT HIT on current ChatGPT ID. To switch account now: log out & log into another ChatGPT ID "
+    "in Brave, then type 's' + ENTER to resume immediately in fresh chats. "
+    "Or press ENTER alone to wait out the cooldown."
+)
+
+
 async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False):
     pending = [n for n in items if not valid(output(folder, n))]
     if not pending:
@@ -1538,7 +1702,12 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
     seen = {n: dhash_bits(output(folder, n)) for n in items if n not in pending}
     if len(pages) != 2 or pages[0] is pages[1]:
         raise RuntimeError("TAB-1 and TAB-2 must be distinct Brave pages")
-    slots = [Slot(p, i, cfg, ui, cooldown) for i, p in enumerate(pages, 1)]
+    # One map for both tabs keeps cid_1 != cid_2 for the whole episode.
+    episode_cids: Dict[str, str] = {}
+    slots = [Slot(p, i, cfg, ui, cooldown, episode_cids) for i, p in enumerate(pages, 1)]
+    # Only one tab asks about a rate limit. The answer applies to both tabs.
+    switch_lock = asyncio.Lock()
+    prompts = {"answered": 0, "switched": False}
 
     for slot in slots:
         slot.preloaded = preloaded
@@ -1547,21 +1716,80 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
         # The next send navigates to HOME under the shared UI lock.
         slot.cid, slot.count, slot.preloaded, slot.resync = "", 0, False, False
 
+    async def switch_account():
+        # Each tab's next send() still opens HOME and uploads IMG_01 for IMG-02..IMG-N.
+        for s in slots:
+            s.switches += 1
+            s.cid, s.count, s.resync, s.preloaded = "", 0, False, False
+        episode_cids.clear()
+        left = sum(not valid(output(folder, n)) for n in items)
+        log(f"Switching ChatGPT ID: TAB-1 and TAB-2 restart in fresh chats ({left} unsaved image(s) left)")
+        limits = []
+        for s in slots:
+            if s.page.is_closed():
+                continue  # send() opens a replacement tab
+            try:
+                await s.fresh()
+                await s.clean_start()
+            except Limited as exc:
+                limits.append((str(exc), s.name))
+            except Exception as exc:
+                # send() rechecks the composer before any upload or Send.
+                log(f"{s.name}: fresh chat check deferred ({snippet(' '.join(str(exc).split()))})")
+        # Cleared last: a tab parked in the cooldown wait resumes only after both tabs are reset.
+        cooldown.until = 0.0
+        for text, who in limits:
+            cooldown.mark(text, who)
+
+    async def offer_switch(answered):
+        async with switch_lock:
+            if prompts["answered"] != answered:
+                return prompts["switched"]  # the other tab already asked about this rate limit
+            try:
+                reply = await asyncio.to_thread(input, f"\n{SWITCH_PROMPT}\n> ")
+            except EOFError:
+                reply = ""
+            except asyncio.CancelledError:
+                # Ctrl+C: the input() thread only ends when a line arrives.
+                log("Stopping. Press ENTER once to close the prompt.")
+                raise
+            switched = reply.strip().lower() == "s"
+            if switched:
+                await switch_account()
+            else:
+                log("Waiting out the shared cooldown on the current ChatGPT ID.")
+            prompts["answered"] += 1
+            prompts["switched"] = switched
+            return switched
+
     async def produce(slot, n, retry):
         dst = output(folder, n)
         if valid(dst):
             return
         # Preserve shared rate-limit handling. Each catch-up gets one generation.
+        # An account switch restarts the image without using one of those attempts.
         waits = 0 if retry else MAX_RATE_LIMIT_WAITS_PER_ITEM
-        for attempt in range(waits + 1):
+        attempt = 0
+        while True:
+            switches = slot.switches
             try:
                 data = await slot.generate(n, items[n], folder)
                 break
             except Limited as exc:
+                if slot.switches != switches:
+                    continue  # limit text from the previous ChatGPT ID
+                answered = prompts["answered"]
                 cooldown.mark(str(exc), slot.name)
                 slot.resync = True
+                if await offer_switch(answered):
+                    continue
                 if attempt == waits:
                     raise
+                attempt += 1
+            except Exception:
+                if slot.switches == switches:
+                    raise
+                log(f"{slot.name}: IMG-{n:02} restarting in a fresh chat after the ChatGPT ID switch")
         async with save:
             dh = dhash_bits(data)
             if dh is None:
@@ -1589,7 +1817,7 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
                     # send() re-syncs slot.count from the actual DOM user turns.
                     slot.resync = True
                 reason = " ".join(str(exc).split())
-                if "expected cid=" not in reason:
+                if "expected cid=" not in reason and "Visible controls:" not in reason:
                     reason = snippet(reason)
                 log(f"{slot.name}: IMG-{n:02} failed ({type(exc).__name__}) {reason}")
 
@@ -1618,6 +1846,69 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False)
     incomplete = [n for n in items if not valid(output(folder, n))]
     if incomplete:
         raise ValueError(f"Incomplete episode {folder.name}: {incomplete}")
+
+
+PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+PROFILE_PORT_SPAN = 10
+
+
+async def cdp_user_data_dirs(p, port):
+    """--user-data-dir paths of the Brave on this CDP port, or None when it cannot be read."""
+    browser = None
+    try:
+        browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=10000)
+        session = await browser.new_browser_cdp_session()
+        try:
+            args = (await session.send("Browser.getBrowserCommandLine"))["arguments"]
+        finally:
+            await session.detach()
+        return [Path(x.split("=", 1)[1].strip('"')).resolve() for x in args if x.startswith("--user-data-dir=")]
+    except Exception:
+        return None
+    finally:
+        if browser is not None:
+            with suppress(Exception):
+                await browser.close()  # disconnects only; Brave keeps running
+
+
+def profile_cdp_port(profile: Path) -> Optional[int]:
+    """CDP port of the Brave that runs this profile right now, else None.
+
+    Brave writes its port and browser id to DevToolsActivePort in the profile folder.
+    The id must match the live endpoint, so a stale file or a reused port never counts.
+    Browser.getBrowserCommandLine cannot be used: it only answers with --enable-automation.
+    """
+    try:
+        port_text, browser_path = (profile / "DevToolsActivePort").read_text(encoding="utf-8").split()[:2]
+        port = int(port_text)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as resp:
+            live_url = json.load(resp).get("webSocketDebuggerUrl", "")
+    except Exception:
+        return None
+    return port if browser_path.startswith("/devtools/browser/") and live_url.endswith(browser_path) else None
+
+
+async def profile_port(p, cfg, default_profile):
+    """--profile only: reuse the port this profile already runs on, else the first free one.
+    The config.json port stays reserved for the config.json profile."""
+    profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
+    first = int(cfg["remote_debugging_port"])
+    span = range(first if profile == default_profile else first + 1, first + PROFILE_PORT_SPAN)
+    running = await asyncio.to_thread(profile_cdp_port, profile)
+    if running:
+        return running
+    free = None
+    for port in span:
+        if not await asyncio.to_thread(cdp_endpoint_alive, port):
+            if free is None:
+                free = port
+            continue
+        dirs = await cdp_user_data_dirs(p, port)
+        if dirs and profile in dirs:
+            return port
+    if free is None:
+        raise RuntimeError(f"No free CDP port in {span.start}-{span.stop - 1} for profile {profile}")
+    return free
 
 
 async def connect(p, cfg):
@@ -1652,8 +1943,11 @@ async def connect(p, cfg):
     return browser.contexts[0]
 
 
-async def live(base, plans):
+async def live(base, plans, profile=None):
     cfg = load_config()
+    default_profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
+    if profile:
+        cfg["brave_chatgpt_profile_dir"] = f"./brave_profiles/{profile}"
     summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})"
                         for path, items in plans)
     log("=" * 80)
@@ -1675,6 +1969,9 @@ async def live(base, plans):
             if context is None:
                 from playwright.async_api import async_playwright
                 p = await stack.enter_async_context(async_playwright())
+                if profile:
+                    cfg["remote_debugging_port"] = await profile_port(p, cfg, default_profile)
+                    log(f"  CDP port   : {cfg['remote_debugging_port']} (--profile {profile})")
                 context = await connect(p, cfg)
                 first = await context.new_page()
                 await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
@@ -1685,6 +1982,13 @@ async def live(base, plans):
                     # Recheck both pages after login, before any upload or send.
                     log(f"TAB-1: composer check deferred until login ({' '.join(str(exc).split())})")
                 input("TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
+                # input() blocked the event loop, so first.url can still show the URL from before login.
+                # Ask the tab itself, then send login callbacks (/?...) and old /c/... chats back to HOME.
+                current = ""
+                with suppress(Exception):
+                    current = await asyncio.wait_for(first.evaluate("() => location.href"), 10)
+                if not first.is_closed() and current != HOME:
+                    await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
                 second = await context.new_page()
                 await second.goto(HOME, wait_until="domcontentloaded", timeout=60000)
                 pages = [first, second]
@@ -1715,7 +2019,11 @@ def main():
     parser = argparse.ArgumentParser(description="WO GALI Agent 2 " + VERSION, allow_abbrev=False)
     parser.add_argument("selector", help="43 | 41-45 | 41,43,45")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--profile", metavar="NAME",
+                        help="use ./brave_profiles/NAME on its own CDP port (default: config.json profile)")
     opt = parser.parse_args()
+    if opt.profile is not None and not PROFILE_NAME_RE.fullmatch(opt.profile):
+        parser.error("--profile NAME: letters, digits, '_', '.', '-' only (no paths)")
     base = Path.cwd()
     plans = []
     for path in discover(base, opt.selector):
@@ -1736,7 +2044,7 @@ def main():
         return
     prevent_windows_sleep(True)
     try:
-        asyncio.run(live(base, plans))
+        asyncio.run(live(base, plans, opt.profile))
     finally:
         prevent_windows_sleep(False)
 
