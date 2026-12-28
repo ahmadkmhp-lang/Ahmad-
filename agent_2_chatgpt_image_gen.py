@@ -1,28 +1,31 @@
-"""WO GALI Agent 2 V11.13 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.17 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 """
 from __future__ import annotations
 
 import argparse
-import tempfile
-from contextlib import suppress
 import asyncio
 import ctypes
 import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+import uuid
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 
-VERSION = "V11.13"
+VERSION = "V11.17"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -203,7 +206,7 @@ def resolve_brave_executable(configured_path: str) -> Optional[str]:
         r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
     ]
     for c in candidates:
-        if c and os.path.exists(c):
+        if c and os.path.isfile(c):
             return str(Path(c).resolve())
     return None
 
@@ -246,6 +249,8 @@ class Cooldown:
 
     def __init__(self) -> None:
         self.until = 0.0
+        self.resumed = asyncio.Event()
+        self.resumed.set()
 
     def remaining(self) -> float:
         return max(0.0, self.until - time.monotonic())
@@ -262,12 +267,14 @@ class Cooldown:
         return delay
 
     async def wait(self, who: str) -> None:
+        await self.resumed.wait()
         if self.remaining() <= 0:
             return
         log(f"  ⏳ [{who}] Waiting for shared cooldown ({fmt_secs(self.remaining())} left)")
         last_note = time.monotonic()
         while self.remaining() > 0:
-            await asyncio.sleep(min(15.0, max(0.5, self.remaining())))
+            await self.resumed.wait()
+            await asyncio.sleep(min(1.0, self.remaining()))
             if self.remaining() > 0 and time.monotonic() - last_note >= 300:
                 log(f"  ⏳ [{who}] Still cooling down — {fmt_secs(self.remaining())} left")
                 last_note = time.monotonic()
@@ -282,11 +289,29 @@ def snippet(text: str, limit: int = 160) -> str:
     return s if len(s) <= limit else "…" + s[-limit:]
 
 
-def cdp_endpoint_alive(port: int) -> bool:
+def endpoint_id(port):
+    """Only accept a real browser debugger on this exact loopback port."""
+    if not 1 <= port <= 65535:
+        return None
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as resp:
-            return resp.status == 200
-    except Exception:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5) as resp:
+            url = urlsplit(json.load(resp)["webSocketDebuggerUrl"])
+        if (url.scheme == "ws" and url.hostname in ("127.0.0.1", "localhost", "::1")
+                and url.port == port and url.path.startswith("/devtools/browser/")):
+            return url.path
+    except (ValueError, KeyError, TypeError, OSError):
+        pass
+    return None
+
+
+def port_available(port):
+    try:
+        with socket.socket() as sock:
+            if os.name == "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
         return False
 
 
@@ -359,7 +384,7 @@ def parse(path, *, dry_run=False):
         raise ValueError(f"{path.name}: expected unique consecutive SECTION B and SECTION C")
     body = text[heads[names.index("B")].end():heads[names.index("C")].start()]
     rows = list(ROW.finditer(body))
-    starts = re.findall(r"^[ \t]*[-*][ \t]+\*\*(?:IMG-|REUSE\b)", body, re.M | re.I)
+    starts = re.findall(r"^[ \t]*(?:[-*+][ \t]*)?\*{0,2}(?:IMG-[0-9]|REUSE\b)", body, re.M | re.I)
     if len(starts) != len(rows):
         raise ValueError(f"{path.name}: malformed Section B image heading")
     items = {}
@@ -368,7 +393,7 @@ def parse(path, *, dry_run=False):
         block = body[m.end():rows[i + 1].start() if i + 1 < len(rows) else len(body)]
         header = m[1] + " " + block.partition("`")[0].split("\n")[0]
         if not m[2]:
-            if not REUSE.search(header):
+            if not REUSE.search(header) or ("`" in block and not REUSE.fullmatch(block.strip().strip("`").strip())):
                 raise ValueError(f"{path.name}: malformed reuse header {header}")
             if dry_run:
                 print("  SKIP", m[1])
@@ -377,7 +402,7 @@ def parse(path, *, dry_run=False):
         if n <= last:
             raise ValueError(f"{path.name}: duplicate or out-of-order IMG-{n:02}")
         last = n
-        if REUSE.search(m[1]) or REUSE.search(block.partition("`")[0]):
+        if REUSE.search(m[1]) or REUSE.fullmatch(block.partition("`")[0].strip(" :\t\n")):
             if dry_run:
                 print(f"  IMG-{n:02} SKIP REUSE")
             continue
@@ -401,26 +426,95 @@ def message(n, prompt):
     return (REFERENCE if n > 1 else "") + prompt + " " + RULE
 
 
-def atomic(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
+def fingerprint(path):
+    if path.is_symlink() or path.is_junction():
+        raise ValueError(f"Refusing redirected destination {path}")
     try:
-        tmp.write_bytes(data)
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def atomic(path, data, *, expected=...):
+    """Write in the target directory. Keep any invalid or duplicate original until verified replacement."""
+    tmp = backup = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".part") as stream:
+            tmp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if tmp.read_bytes() != data:
+            raise OSError(f"Short or altered staging write: {path}")
+        if expected is not ... and expected is not None:
+            if fingerprint(path) != expected:
+                raise RuntimeError(f"Destination changed during generation: {path}")
+            backup = path.with_name(path.name + "." + uuid.uuid4().hex[:10] + ".bak")
+            with backup.open("xb") as stream:
+                old = path.read_bytes()
+                stream.write(old)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if backup.read_bytes() != old:
+                raise OSError(f"Cannot verify backup: {backup}")
+            log(f"Preserved previous file as {backup.name}")
         for i in range(8):
             try:
-                os.replace(tmp, path)
-                return
+                if expected is not ... and fingerprint(path) != expected:
+                    raise RuntimeError(f"Destination changed during generation: {path}")
+                if expected is None and os.name == "nt":
+                    os.rename(tmp, path)  # Windows refuses to clobber a racing writer
+                else:
+                    os.replace(tmp, path)
+                break
             except PermissionError:
                 if i == 7:
                     raise
                 time.sleep(0.2 * (i + 1))
+        if path.read_bytes() != data:
+            raise OSError(f"Final file verification failed: {path}")
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def inventory(folder, items, *, report=False):
+    """Return hashes of unique, valid PNGs and exact targets that still need work."""
+    seen, pending = {}, {}
+    for n in sorted(items):
+        dst = output(folder, n)
+        stamp = fingerprint(dst)
+        if stamp is None or not valid(dst):
+            pending[n] = stamp
+            if report and stamp is not None:
+                log(f"Invalid PNG: {dst.name}. Will preserve before replacement.")
+            if report and stamp is None:
+                for alternate in folder.glob(f"IMG_{n:02}*.png"):
+                    if re.match(fr"IMG_{n:02}(?!\d)", alternate.name, re.I):
+                        log(f"Ignoring noncanonical file {alternate.name}. Expected {dst.name}")
+            continue
+        dh = dhash_bits(dst)
+        if dh is None or fingerprint(dst) != stamp:
+            raise OSError(f"PNG changed or could not be hashed: {dst}")
+        other = next((i for i, prior in seen.items() if hamming(dh, prior) <= DHASH_DUP_MAX_BITS), None)
+        if other is not None:
+            pending[n] = stamp
+            if report:
+                log(f"Duplicate match IMG-{n:02} vs IMG-{other:02}. Keeping earlier number and backing up "
+                    f"{dst.name} before replacement.")
+        else:
+            seen[n] = dh
+    if report and seen:
+        log(f"{folder.name}: verified, skipping " + ", ".join(f"IMG-{n:02}" for n in seen))
+    return seen, pending
 
 
 def decode(data):
     """Validate only. Never transform or re-save the downloaded file."""
-    from PIL import Image, ImageOps
+    from PIL import Image
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"Download has no original PNG signature ({len(data)} bytes)")
     with Image.open(io.BytesIO(data)) as im:
         if im.format != "PNG":
             raise ValueError(f"Official download returned {im.format}, expected original PNG. No conversion performed.")
@@ -431,7 +525,7 @@ def decode(data):
         im.verify()
     with Image.open(io.BytesIO(data)) as im:
         im.load()
-        w, h = ImageOps.exif_transpose(im).size
+        w, h = im.size
         if min(w, h) < MIN_IMAGE_SIDE or h <= w:
             raise ValueError(f"Expected portrait, minimum side 512, got {w}x{h}")
     if len(data) <= 50 * 1024:
@@ -461,6 +555,8 @@ def prepare(base, path, items):
     slug = build_ep_slug(path.stem)
     legacy = re.sub(r"[^A-Za-z0-9]+", "_", path.stem).strip("_")[:32]
     folder = base / (slug + "_IMAGES")
+    if folder.is_symlink() or folder.is_junction() or folder.resolve().parent != base.resolve():
+        raise ValueError(f"Refusing redirected episode directory {folder}")
     folder.mkdir(exist_ok=True)
     state = dict(story_md_path=str(path.resolve()), story_md_name=path.name,
                  story_topic=extract_story_topic_name(path), story_slug=slug, legacy_slug=legacy,
@@ -469,197 +565,357 @@ def prepare(base, path, items):
     return folder
 
 
-# All state used to authorize a click is recomputed in that same JS task.
+# Recheck the bound result and official action inside the capture phase of each click.
 DOM = r"""function inspectComposer(a) {
  const all=(s,r=document)=>Array.from(r.querySelectorAll(s));
- const shown=e=>!!e && e.getClientRects().length && getComputedStyle(e).visibility!=='hidden'
-     && !e.closest('[hidden],[aria-hidden=true]') && e.getBoundingClientRect().width>1;
+ const shown=e=>{
+   if(!e||!e.isConnected||e.closest('[hidden],[aria-hidden=true],[inert]'))return false;
+   const b=e.getBoundingClientRect(),style=getComputedStyle(e);
+   return b.width>1&&b.height>1&&style.visibility==='visible'&&style.display!=='none';
+ };
  const visible=(s,r)=>all(s,r).filter(shown);
+ const onScreen=e=>{
+   if(!shown(e))return false;
+   const box=e.getBoundingClientRect();
+   if(box.bottom<=0||box.right<=0||box.top>=innerHeight||box.left>=innerWidth)return false;
+   for(let p=e;p;p=p.parentElement){
+     const css=getComputedStyle(p);
+     if(+css.opacity===0||css.contentVisibility==='hidden')return false;
+   }
+   return true;
+ };
+ const compact=s=>String(s||'').replace(/\s+/gu,' ').trim();
  const label=e=>['aria-label','title','data-testid','data-test-id'].map(k=>e.getAttribute(k)||'')
      .concat(e.innerText||'').join(' ').trim().toLowerCase();
  const buttons='button,[role=button],a[download]';
- const enabled=e=>e && !e.matches(':disabled,[aria-disabled=true]') && !e.closest('[inert]');
+ const controls=buttons+',a[aria-label],a[title]';
+ const enabled=e=>!!e&&!e.matches(':disabled')&&!e.closest('[aria-disabled=true],[inert]');
  const clean=e=>!e.closest('aside,nav,[role=navigation],[role=dialog],[data-testid*=sidebar]');
  const main=document.querySelector('main')||document;
- const units=s=>{const es=all(s,main).filter(e=>clean(e)&&shown(e));return es.filter(e=>!es.some(p=>p!==e&&p.contains(e)))};
  const userSelector='[data-turn=user],[data-message-author-role=user],[data-user-message-bubble=true],[data-content-search-unit-key$=":user"],[data-chatgpt-search-unit-key$=":user"]';
- const users=units(userSelector);
- const answers=units('[data-turn=assistant],[data-turn=tool],[data-message-author-role=assistant],[data-message-author-role=tool],[data-markdown-text-style="assistant-message"],[data-content-search-unit-key$=":assistant"],[data-chatgpt-search-unit-key$=":assistant"]');
- const fail=error=>({error});
- const urlFail=reason=>fail(`${reason}: ${location.href} (expected cid=${a.id})`);
- if(location.origin!=='https://chatgpt.com') return urlFail('Unexpected origin');
- const cid=location.pathname.match(/^\/c\/([a-z0-9-]+)/i)?.[1]||'';
- if(a.op==='sync')
-   return {cid,users:users.length,href:location.href};
- if(a.after){
-   // Turn 1 may replace ChatGPT's temporary redirect UUID with the server UUID.
-   // Later turns stay locked to the established conversation.
-   if(!cid||(a.count>1&&a.id&&cid!==a.id))return {waiting:true,users:users.length,chat:cid,href:location.href};
- }else if(a.id ? cid!==a.id : location.pathname!=='/'){
-   return urlFail('Unexpected conversation URL');
- }
- if(users.length>a.count || (!a.after && (a.id ? users.length<1 : users.length!==a.count)))
-     return fail(`Unexpected user turn count (users=${users.length}, expected=${a.count}, path=${location.pathname}, cid=${cid||'-'}, first=${users[0]?users[0].tagName+'['+(users[0].getAttribute('data-testid')||users[0].getAttribute('data-turn')||users[0].getAttribute('data-message-author-role')||'')+']':'-'})`);
- if(!a.after && !users.length && (answers.length || visible('[data-testid^=conversation-turn-]',main).length))
-     return fail('Stale chat history');
+ const answerSelector='[data-turn=assistant],[data-turn=tool],[data-message-author-role=assistant],[data-message-author-role=tool],[data-markdown-text-style="assistant-message"],[data-content-search-unit-key$=":assistant"],[data-chatgpt-search-unit-key$=":assistant"]';
  const progress='[aria-busy=true],[role=progressbar],progress,[data-state=uploading],[data-state=loading],[data-is-streaming=true],[data-testid*=loading i],[aria-label*=uploading i],[class*=animate-spin],[class*=animate-pulse],[class*=shimmer]';
- const stop=visible(buttons).some(b=>clean(b)&&/stop-button|stop generating|stop streaming|stop response|^stop$|रोकें/.test(label(b)));
  const modalSelector='[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]';
- const dialogs=visible(modalSelector);
+ const dialogs=visible(modalSelector).filter(onScreen);
  const dialogText=dialogs.map(e=>e.innerText).join('\n');
  const alerts=visible('[role=alert],[data-sonner-toast],[data-testid*=toast]')
     .filter(e=>!e.closest(modalSelector)&&!e.querySelector(modalSelector))
     .map(e=>e.innerText).join('\n');
  const waiting={notice:alerts,dialogText};
+ const fail=error=>({error});
+ const urlFail=reason=>fail(reason+' at '+location.pathname+' (expected cid='+a.id+')');
+ if(location.origin!=='https://chatgpt.com')return urlFail('Unexpected origin');
+ const cid=location.pathname.match(/^\/c\/([a-z0-9-]+)\/?$/i)?.[1]||'';
+ const refText=(b,k)=>(b.getAttribute(k)||'').split(/\s+/).filter(Boolean)
+   .map(id=>b.getRootNode().getElementById?.(id)?.textContent||'').join(' ');
+ const nameOf=b=>compact(b.getAttribute('aria-label')||refText(b,'aria-labelledby')||
+   b.getAttribute('title')||b.innerText||b.getAttribute('data-tooltip')||
+   b.getAttribute('data-tooltip-content')||b.querySelector('svg title')?.textContent||
+   b.querySelector('svg[aria-label]')?.getAttribute('aria-label')||
+   b.getAttribute('data-testid')||b.getAttribute('data-action')||b.id);
+ const labelsIn=bs=>Array.from(new Set(bs.map(b=>nameOf(b).slice(0,48)||'?'))).join(' | ');
+ // An href or a blob alone does not authorize a download.
+ const isDownload=b=>{
+   const name=nameOf(b).replace(/[-_]+/g,' ');
+   return /^(?:(?:image |viewer )?download(?: (?:this |generated |original )?(?:image|photo|file)(?: \d+)?| original| png)?(?: button| btn)?|डाउनलोड)(?:\s*\([^)]*\))?$/i.test(name)&&
+     !/\b(?:all|app|preview|thumbnail|low.res|share|copy)\b/i.test(name);
+ };
+ const isClose=b=>/^(?:close[ _-](?:image[ _-])?viewer|(?:image[ _-])?viewer[ _-]close)(?:[ _-](?:button|btn))?(?:\s*\([^)]*\))?$/i.test(nameOf(b));
+ const center=e=>{
+   const b=e.getBoundingClientRect();
+   return {x:b.left+b.width/2,y:b.top+b.height/2};
+ };
+ const hit=e=>{
+   const {x,y}=center(e),top=document.elementFromPoint(x,y);
+   return !!top&&(e===top||e.contains(top));
+ };
+ const activeControls=all(controls).filter(onScreen);
+ const closeControls=activeControls.filter(isClose);
+ const closes=closeControls.length>1?closeControls.filter(hit):closeControls;
+ const viewerSelector='[data-testid*=lightbox i],[data-testid*=image-viewer i],[class*=lightbox i],[class*=image-viewer i]';
+ const viewerOpen=closeControls.length>0||visible(viewerSelector).some(e=>onScreen(e)&&
+    e.getBoundingClientRect().height>innerHeight*.4&&
+    (getComputedStyle(e).position==='fixed'||e.matches(modalSelector)||!!e.closest('[data-radix-portal]')));
+ const ready=im=>im.complete&&Math.min(im.naturalWidth,im.naturalHeight)>=256;
+ const clearImage=im=>{
+   // backdrop-filter blurs what is behind a layer. Only filter affects this image.
+   for(let e=im;e;e=e.parentElement){
+     const css=getComputedStyle(e);
+     if(+css.opacity<.12||css.visibility!=='visible'||css.contentVisibility==='hidden')return false;
+     for(const m of css.filter.matchAll(/blur\(([\d.]+)/gi))if(+m[1]>.3)return false;
+   }
+   return true;
+ };
+ const src=im=>im.currentSrc||im.src||'';
+ const asset=im=>{
+   const url=src(im);
+   let id=im.getAttribute('data-file-id')||'';
+   if(!id&&/^https?:/i.test(url)){
+     const u=new URL(url);
+     id=u.searchParams.get('id')||u.searchParams.get('file_id')||
+         u.pathname.match(/(?:^|\/)(file[-_][a-z0-9_-]+)/i)?.[1]||'';
+   }
+   return {url,id,ratio:im.naturalWidth/im.naturalHeight};
+ };
+ const sameAsset=(x,y)=>!!(x.id&&y.id?x.id===y.id:x.url&&x.url===y.url);
+ const session=window.__wgViewer;
+ const viewerBound=session&&session.cid===cid&&session.key===a.key&&session.turn===a.turn&&session.count===a.count;
+ // The element is tagged for Playwright. A React update between validation and
+ // the actual click must not permit a different image or control to receive it.
+ const mark=(el,kind)=>{
+   if(a.guardTarget)return {allow:a.guardTarget===el&&kind===a.kind};
+   window.__wgDisarm?.();
+   const token=crypto.randomUUID(), attr='data-wg-'+kind;
+   el.setAttribute(attr,token);
+   const disarm=()=>{
+     window.removeEventListener('click',guard,true);
+     el.removeAttribute(attr);
+     delete window.__wgDisarm;
+   };
+   const guard=event=>{
+     const intended=event.composedPath().includes(el);
+     let ok=false;
+     try{ok=intended&&inspectComposer({...a,guardTarget:el,kind}).allow===true}catch{}
+     disarm();
+     if(ok){
+       window.__wgClicked=token;
+       if(kind==='open')window.__wgViewer.opened=true;
+     }else{
+       event.preventDefault();
+       event.stopImmediatePropagation();
+     }
+   };
+   window.__wgDisarm=disarm;
+   window.addEventListener('click',guard,true);
+   return {token,button:kind==='download',viewer:kind==='open'};
+ };
+ // Inspect the active viewer before counting conversation nodes. When the chat
+ // is inert or virtualized the original message and card may both be detached.
+ const chatPart=userSelector+','+answerSelector+',[data-testid^=conversation-turn-]';
+ const overlayHost=im=>{
+   for(let p=im.parentElement;p&&p!==document.body;p=p.parentElement){
+     if(p.matches(modalSelector+','+viewerSelector+',[data-radix-portal],[popover]'))return p;
+     const box=p.getBoundingClientRect();
+     if(getComputedStyle(p).position==='fixed'&&box.width>=innerWidth*.45&&box.height>=innerHeight*.45)return p;
+   }
+   return null;
+ };
+ const largeBox=im=>{
+   const b=im.getBoundingClientRect(),c=center(im);
+   return b.width>=Math.min(155,innerWidth*.19,innerHeight*.17)&&
+     b.height>=Math.min(240,innerHeight*.29)&&
+     Math.abs(c.x-innerWidth/2)<=innerWidth*.26&&c.y>innerHeight*.15&&c.y<innerHeight*.84;
+ };
+ const viewerGroup=b=>b.closest('[role=toolbar],header,'+modalSelector+','+viewerSelector);
+ const toolbarMatches=(b,close)=>{
+   if(b.closest('[role=menu],[role=menuitem],[contenteditable=true]'))return false;
+   const g=viewerGroup(close);
+   if(g&&g===viewerGroup(b))return true;
+   if(b.closest(chatPart))return false;
+   const c=center(close),p=center(b);
+   return c.y<=Math.max(115,innerHeight*.22)&&Math.abs(c.y-p.y)<=Math.max(42,innerHeight*.055)&&
+       p.x>=innerWidth*.40;
+ };
+ const viewerStatus=()=>{
+   const close=closes.length===1?closes[0]:null;
+   const buttonsHere=activeControls.filter(b=>isDownload(b)&&enabled(b)&&hit(b)&&close&&toolbarMatches(b,close));
+   // Some portals make the foreground decorative for screen readers and put
+   // its accessible name on the selected thumbnail instead.
+   const big=all('img').filter(im=>!im.closest('[hidden],[inert]')&&largeBox(im)&&ready(im)&&clearImage(im));
+   const candidates=[];
+   let hosts=0, conflicts=0, covered=0;
+   for(const im of big){
+     const host=overlayHost(im), top=document.elementFromPoint(center(im).x,center(im).y);
+     const inChat=im.closest(chatPart);
+     const over=top&&(im===top||im.contains(top)||(top.contains(im)&&!inChat)||
+       (host&&host.contains(top)&&!top.matches('img')&&!top.closest(chatPart)&&!inChat));
+     if(!over){covered++;continue}
+     // A portal can be a sibling of main, or wrap it. The full-screen Close
+     // control plus a foreground layer is sufficient for a non-semantic host.
+     const reparented=im===session?.source&&(!session.parent?.contains(im)||!!host);
+     if(!host&&(!close||(!reparented&&im.closest(chatPart))))continue;
+     if(!host&&im.closest('aside,nav,[role=navigation]'))continue;
+     hosts++;
+     const x=asset(im),y=session?.asset;
+     const same=y&&sameAsset(x,y);
+     const differentFile=!same&&x.url&&y?.url&&/^https?:/i.test(x.url)&&/^https?:/i.test(y.url)&&
+       new URL(x.url).origin===new URL(y.url).origin&&new URL(x.url).pathname!==new URL(y.url).pathname&&
+       /\.(png|jpe?g|webp)$/i.test(new URL(y.url).pathname);
+     if(!y||(!same&&((x.id&&y.id)||differentFile||session.oldAssets.some(o=>sameAsset(x,o))||
+        Math.abs(x.ratio/y.ratio-1)>.06))){conflicts++;continue}
+     candidates.push({im,host,same});
+   }
+   const exact=candidates.filter(c=>c.same);
+   const choices=exact.length?exact:candidates;
+   const info={
+     bigCount:big.length,hostFound:hosts>0,downloadsFound:buttonsHere.length,
+     filteredByPreviousControls:0,reusedControls:buttonsHere.filter(b=>session?.controls.has(b)).length,
+     closeCount:closes.length,foregroundCount:choices.length,covered,conflicts,
+     viewerLabels:labelsIn(activeControls.filter(b=>!b.closest(chatPart)||isClose(b)||isDownload(b)))
+   };
+   return {info,choice:choices.length===1?choices[0]:null,button:buttonsHere[0]};
+ };
+ if(a.op==='dismiss'){
+   if(cid!==a.id)return urlFail('Conversation changed during viewer cleanup');
+   const close=closes.length===1?closes[0]:null;
+   for(const b of all('[data-wg-close]'))b.removeAttribute('data-wg-close');
+   if(close&&enabled(close)&&hit(close))close.setAttribute('data-wg-close','yes');
+   const foreground=session?.foreground;
+   const overlayRemains=!!(session?.opened&&(
+       (foreground&&onScreen(foreground)&&largeBox(foreground)&&
+          !(foreground===session.source&&session.parent?.contains(foreground)&&!viewerOpen)&&
+          (overlayHost(foreground)||(!foreground.closest(chatPart)&&foreground!==session.source)))||
+       (session.toolbar&&onScreen(session.toolbar)&&hit(session.toolbar)&&!session.toolbar.closest(chatPart))||
+       dialogs.some(d=>visible('img',d).some(largeBox))));
+   const chatBack=visible('#prompt-textarea,textarea,[contenteditable=true],'+userSelector)
+       .some(e=>clean(e)&&!e.closest('[inert],'+viewerSelector)&&
+          (e.matches(userSelector)?main.contains(e):!e.closest('[data-turn],[data-message-author-role]')));
+   return {open:viewerOpen||overlayRemains,close:!!close?.hasAttribute('data-wg-close'),chatBack,cid};
+ }
+ if(a.op==='viewer'){
+   const {info,choice,button}=viewerStatus();
+   if(!viewerBound||!session.opened||!cid||cid!==a.id)return {...info,error:'Viewer lost its bound turn or conversation'};
+   if(choice)session.foreground=choice.im;
+   if(!choice||info.closeCount!==1||info.downloadsFound!==1){
+     session.stable=null;
+     return info;
+   }
+   const {im}=choice,box=im.getBoundingClientRect();
+   session.toolbar=button;
+   const signature=[src(im),...[box.x,box.y,box.width,box.height].map(Math.round)].join('|');
+   const prev=session.stable;
+   if(!prev||prev.signature!==signature||prev.button!==button||prev.im!==im){
+     session.stable={signature,button,im,since:performance.now()};
+     return {...info,transition:true};
+   }
+   if(performance.now()-prev.since<600)return {...info,transition:true};
+   return {...info,...mark(button,'download')};
+ }
+ const units=s=>{
+   const nodes=all(s,main).filter(e=>clean(e)&&shown(e));
+   return nodes.filter(e=>!nodes.some(p=>p!==e&&p.contains(e)));
+ };
+ const users=units(userSelector),user=users.at(-1);
+ const answers=units(answerSelector);
+ const stop=activeControls.some(b=>clean(b)&&/stop-button|stop generating|stop streaming|stop response|^stop$|रोकें/.test(label(b)));
+ if(a.op==='sync')return {cid,users:users.length,href:location.href,viewer:viewerOpen};
  if(a.after){
-   const excludedResult=userSelector+',button[aria-label*=avatar i],aside,nav,[role=navigation],'+
-       '[data-testid*=sidebar i],form,[role=form],[contenteditable=true],#prompt-textarea,'+
-       '#composer,[data-testid*=composer i],[id^=composer-],[class~="composer"]';
-   const large=im=>im.naturalWidth>=256||/generated image/i.test(im.alt);
-   const ready=im=>im.complete&&Math.min(im.naturalWidth,im.naturalHeight)>=256;
-   const clearImage=(im,root)=>{
-     for(let e=im;e&&e!==root;e=e.parentElement){
-       const css=getComputedStyle(e);
-       if(/blur\((?!0px)/.test(css.filter)||Number(css.opacity)<0.95||e.matches(progress))return false;
-     }
-     return true;
+   if(!cid||(a.id&&cid!==a.id))return {...waiting,waiting:true,users:users.length,chat:cid,href:location.href};
+ }else{
+   if(a.id?cid!==a.id:location.pathname!=='/')return urlFail('Unexpected conversation URL');
+   if(!a.id&&(users.length||answers.length||visible('[data-testid^=conversation-turn-]',main).length))
+     return fail('Stale chat history on new chat page');
+   if(a.id&&!users.length)return waiting;
+ }
+ const userId=e=>{
+   const node=e?.closest('[data-message-id]')||e?.querySelector('[data-message-id]');
+   return node?.getAttribute('data-message-id')||e?.closest('[data-turn-id]')?.getAttribute('data-turn-id')||
+      e?.getAttribute('data-content-search-unit-key')||e?.getAttribute('data-chatgpt-search-unit-key')||'';
+ };
+ const userText=e=>{
+   const copy=e.cloneNode(true);
+   for(const n of all('button,[role=button],svg,script,style,[aria-hidden=true],[data-testid^=attachment]',copy))n.remove();
+   for(const br of all('br',copy))br.replaceWith(' ');
+   for(const p of all('p,div,li',copy))p.append(' ');
+   const bubbles=[e,...all('[data-user-message-bubble],.whitespace-pre-wrap',e)];
+   return [copy.textContent,...bubbles.flatMap(b=>[b.innerText,b.textContent])].map(compact);
+ };
+ const expected=compact(a.text);
+ const matches=e=>userText(e).some(s=>s===expected||s.includes(expected));
+ const excludedResult=userSelector+',button[aria-label*=avatar i],aside,nav,[role=navigation],'+
+    '[data-testid*=sidebar i],form,[role=form],[contenteditable=true],#prompt-textarea,'+
+    '#composer,[data-testid*=composer i],[id^=composer-],[class~="composer"]';
+ const resultLike=im=>!im.closest(excludedResult)&&clean(im)&&shown(im)&&
+    (ready(im)||/generated image/i.test(im.alt))&&
+    im.getBoundingClientRect().width>=100&&im.getBoundingClientRect().height>=100;
+ const captureTurn=()=>{
+   window.__wgTurn={
+     token:a.pasteId,last:user,ids:new Set(users.map(userId).filter(Boolean)),
+     users:new Map(users.map(e=>[e,userText(e)[0]])),repeat:users.some(matches),
+     assets:all('img',main).filter(resultLike).map(asset)
    };
-   // Only explicit image Download actions. Never infer an action from screen position.
-   const downloads=r=>visible('button,[role=button]',r).filter(b=>{
-     const info=[label(b),b.id,b.getAttribute('data-tooltip'),b.getAttribute('data-action'),
-       b.getAttribute('data-tooltip-content'),b.getAttribute('aria-description')]
-       .concat(all('svg title,svg[aria-label],use',b).map(e=>e.textContent||e.getAttribute('aria-label')||e.getAttribute('href')))
-       .join(' ').toLowerCase();
-     return enabled(b)&&/(?:^|[^a-z])download(?:$|[^a-z])|डाउनलोड/.test(info)&&
-       !/download[-_ ]all|download[-_ ]app|share|copy|preview|thumbnail|low[-_ ]res/.test(info)
-       && !b.closest(excludedResult);
-   });
-   const mark=b=>{
-     for(const old of all('[data-wg-download]'))old.removeAttribute('data-wg-download');
-     b.setAttribute('data-wg-download','active');
-     return {button:true};
-   };
-   // A modal can hide, detach, or make the original chat inert. Require the same
-   // conversation and a newly visible viewer opened from the verified result.
-   if(a.op==='viewer'){
-     const session=window.__wgViewer;
-     if(!session||session.key!==a.key||session.cid!==cid||session.turn!==a.count)
-       return fail('Image viewer is not bound to this result');
-     const seen=new Set();
-     // Carousel/filmstrip thumbnails can also pass `large` via naturalWidth.
-     // Only the dominant rendered full-size image is the downloadable result.
-     const fullSize=im=>{
-       const box=im.getBoundingClientRect();
-       return box.width>=220&&box.height>=220&&ready(im)&&!session.previous.has(im);
-     };
-     for(const im of visible('img').filter(fullSize)){
-       for(let r=im.parentElement;r&&r!==document.body&&!r.matches('main');r=r.parentElement){
-         const box=r.getBoundingClientRect();
-         const overlay=r.matches(modalSelector+',[data-testid*=lightbox i],[data-testid*=image-viewer i],'+
-             '[class*=lightbox i],[class*=image-viewer i],[data-radix-portal],[popover]')||
-             (getComputedStyle(r).position==='fixed'&&box.width>=innerWidth*0.55&&box.height>=innerHeight*0.55);
-         if(!overlay||!clearImage(im,r.parentElement)||visible(progress,r).length)continue;
-         const controls=downloads(r);
-         if(!controls.length)continue;
-         if(visible('img',r).filter(fullSize).length!==1||controls.length!==1)
-           return fail('Ambiguous image viewer or Download action');
-         seen.add(controls[0]);
-         break;
-       }
-     }
-     if(seen.size>1)return fail('Multiple image viewers');
-     return seen.size===1?mark(Array.from(seen)[0]):waiting;
-   }
-   const user=users.at(-1);
-   const replies=user?answers.filter(e=>user.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING):[];
-   // Finished image cards can replace the assistant node entirely.
-   const afterUser=e=>user && (user.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING)
-      && clean(e) && !e.closest(excludedResult);
-   const images=user && main!==document ? visible('img',main).filter(im=>large(im)&&afterUser(im)) : [];
+ };
+ if(a.after){
+   const replies=user?answers.filter(e=>!user.contains(e)&&!!(user.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING)):[];
+   const afterUser=e=>user&&!user.contains(e)&&(user.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING)
+      &&clean(e)&&!e.closest(excludedResult);
+   const images=user&&main!==document?all('img',main).filter(im=>afterUser(im)&&resultLike(im)&&clearImage(im)):[];
    const status={users:users.length,replies:replies.length,images:images.length,stop,chat:cid,
-                 matched:false,notice:alerts,dialogText};
-   status.cid=cid;
-   if(!user||users.length>a.count)return status;
-   const compact=s=>String(s||'').replace(/[\u200b\ufeff]/g,'').replace(/\s+/gu,' ').trim();
-   const expected=compact(a.text);
-   const head=Array.from(expected).slice(0,100).join('');
-   const core=Array.from(expected).slice(180,280).join('');
-   const tail=Array.from(expected).slice(-60).join('');
-   let starts=false;
-   const matches=text=>{
-     const s=compact(text);
-     if(s.includes(expected))return true;
-     const first=s.indexOf(head);
-     const coreAt=core?s.indexOf(core):-1;
-     const tailAt=tail?s.indexOf(tail):-1;
-     if(first<0&&coreAt<0&&tailAt<0)return false;
-     starts=true;
-     const end=s.lastIndexOf(tail);
-     return (first>=0&&end>=first+head.length)||(coreAt>=0&&end>=coreAt+core.length);
-   };
-   const bubbles=[user].concat(all('[data-user-message-bubble],.whitespace-pre-wrap',user));
-   const matched=bubbles.some(e=>{
-     const copy=e.cloneNode(true);
-     for(const el of all('button,[role=button],svg,script,style',copy))el.remove();
-     for(const br of all('br',copy))br.replaceWith(' ');
-     return matches(copy.textContent)||matches(e.textContent)||matches(e.innerText);
-   });
-   if(!matched){
-     // A background/hydration click can be lost. Retry expansion every 3 seconds.
-     const now=Date.now(), last=Number(user.dataset?.wgExpandAt||0);
-     if(a.op==='state'&&(!last||now-last>=3000)){
-       const more=visible('button,[role=button]',user).find(b=>
-         enabled(b)&&/^show more\b/i.test(compact(b.innerText||b.getAttribute('aria-label'))));
-       if(more){
-         user.setAttribute('data-wg-expand-at',String(now));
-         more.click();
+                 matched:false,notice:alerts,dialogText,cid};
+   if(!user||viewerOpen||!a.turn)return status;
+   const snap=window.__wgTurn?.token===a.turn?window.__wgTurn:null;
+   const id=userId(user);
+   if(a.userId&&a.userId!==id)return status;
+   const confirmed=!!(a.userId&&id===a.userId);
+   if(!confirmed){
+     if(snap){
+       const appended=snap.last?.isConnected&&snap.last!==user&&
+          !!(snap.last.compareDocumentPosition(user)&Node.DOCUMENT_POSITION_FOLLOWING);
+       if((id&&snap.ids.has(id))||(!id&&(snap.users.get(user)===userText(user)[0]||
+           (snap.repeat&&!appended&&!snap.users.has(user)))))return status;
+     }else if(!(a.bound&&a.id)&&!(a.count===1&&!a.id&&users.length===1))return status;
+     if(!matches(user)){
+       // Never authorize from the shared reference prefix or single-image lock.
+       const now=Date.now(),last=Number(user.dataset?.wgExpandAt||0);
+       if(a.op==='state'&&now-last>=3000){
+         const more=visible(buttons,user).find(b=>enabled(b)&&/^show more\b/i.test(nameOf(b)));
+         if(more){user.dataset.wgExpandAt=String(now);more.click()}
        }
+       return status;
      }
-     // With a verified prompt anchor, a ready image can still authorize this
-     // turn even if ChatGPT keeps the user bubble truncated in the DOM.
-     if(!starts)return status;
    }
-   status.matched=matched;
+   status.matched=true;
+   status.userId=id;
    status.notice=alerts+'\n'+replies.map(e=>e.innerText).join('\n');
-   if(!cid||stop||replies.some(e=>e.matches(progress)||visible(progress,e).length||
-       /creating image|generating image|image creation in progress/i.test(e.innerText)))return status;
-   if(replies.some(e=>e.matches('[data-testid*=multigen i],[data-testid*=paragen i]')||
-      visible('[data-testid*=multigen i],[data-testid*=paragen i]',e).length))
+   const multi='[data-testid*=multigen i],[data-testid*=paragen i]';
+   if(stop||dialogs.length||replies.some(e=>e.matches(progress)||visible(progress,e).length||
+      /creating image|generating image|image creation in progress/i.test(e.innerText)))return status;
+   if(replies.some(e=>e.matches(multi)||visible(multi,e).length)||images.some(im=>im.closest(multi)))
       return fail('Multiple variations offered');
    if(images.length>1)return fail('Multiple result images');
    if(!images.length)return status;
    const im=images[0];
-   const owner=im.closest('article, [data-testid^="conversation-turn-"], section') ||
-       im.parentElement?.parentElement || main;
-   if(!ready(im)||!clearImage(im,main)||visible(progress,main).some(afterUser))return status;
-   if(im.closest('[data-testid*=multigen i],[data-testid*=paragen i]'))
-       return fail('Multiple variations offered');
-   // Prefix-only matches reach here only for the expected turn with one ready result.
-   status.matched=true;
-   // A load event or a replacement element restarts the stability timer.
-   if(!im.__wgResultId){
-     im.__wgResultId=crypto.randomUUID();
-     im.addEventListener('load',()=>{delete im.__wgResultId},{once:true});
+   if(!ready(im)||!src(im)||visible(progress,main).some(afterUser))return status;
+   if(snap?.assets.some(o=>sameAsset(o,asset(im))))return status;
+   // Track the logical result across re-renders, but restart stabilization on a
+   // source, dimensions or load change even if the underlying node is reused.
+   const binding=window.__wgResult;
+   if(!binding||binding.turn!==a.turn||binding.url!==src(im)||binding.w!==im.naturalWidth||binding.h!==im.naturalHeight){
+     window.__wgResult={key:crypto.randomUUID(),turn:a.turn,url:src(im),w:im.naturalWidth,h:im.naturalHeight};
    }
-   const key=im.__wgResultId+'|'+im.naturalWidth+'x'+im.naturalHeight;
+   const result=window.__wgResult;
+   if(result.im!==im){
+     result.im=im;
+     im.addEventListener('load',()=>{if(result.im===im)result.key=crypto.randomUUID()},{once:true});
+   }
+   const key=result.key;
+   const wrapper=im.closest('button,[role=button]');
+   const opener=wrapper&&/^(?:open )?(?:generated )?image(?: \d+)?$/i.test(nameOf(wrapper))?wrapper:im;
    if(a.op==='download'||a.op==='openViewer'){
-     if(key!==a.key||dialogs.length)return fail('Image or page changed before Download');
-     const buttonsHere=downloads(owner).filter(b=>main.contains(b)&&afterUser(b));
-     if(buttonsHere.length>1)return fail('Ambiguous Download buttons');
-     if(buttonsHere.length===1)return mark(buttonsHere[0]);
-     if(a.op==='download')return {button:false};
-     window.__wgViewer={cid,key,turn:a.count,previous:new Set(visible('img').filter(large))};
-     return {viewer:true};
+     if(key!==a.key||!a.id||cid!==a.id)return fail('Result changed before Download');
+     let owner=im.parentElement;
+     for(let n=owner;n&&n!==main&&main.contains(n);n=n.parentElement){
+       if(n.contains(user)||visible('img',n).filter(resultLike).length>1)break;
+       owner=n;
+       if(n.matches('article,[data-testid^=conversation-turn-],'+answerSelector))break;
+     }
+     const local=owner&&owner!==main&&!owner.contains(user)?activeControls.filter(b=>owner.contains(b)&&afterUser(b)):[];
+     const dl=local.filter(b=>enabled(b)&&isDownload(b)&&hit(b));
+     if(dl.length>1)return fail('Ambiguous result Download buttons');
+     if(dl.length===1)return mark(dl[0],'download');
+     const ownerLabels=labelsIn(local);
+     if(a.op==='download')return {button:false,ownerLabels};
+     if(a.guardTarget)return {allow:a.kind==='open'&&opener===a.guardTarget&&viewerBound&&session.source===im};
+     window.__wgViewer={cid,key,count:a.count,turn:a.turn,asset:asset(im),source:im,parent:im.parentElement,
+       controls:new Set(all(controls)),oldAssets:all('img',main).filter(e=>e!==im&&resultLike(e)).map(asset)};
+     return {ownerLabels,...mark(opener,'open')};
    }
-   for(const el of all('[data-wg-result=active]'))if(el!==im)el.removeAttribute('data-wg-result');
-   im.setAttribute('data-wg-result','active');
-   status.key=key;status.w=im.naturalWidth;status.h=im.naturalHeight;
-   return status;
+   for(const el of all('[data-wg-result]'))if(el!==opener)el.removeAttribute('data-wg-result');
+   opener.setAttribute('data-wg-result',key);
+   return {...status,key,w:result.w,h:result.h};
  }
- if(dialogs.length || visible('[data-testid=login-button],#challenge-form').length || stop) return waiting;
- // A CDP page is fixed for the whole send transaction. A reload must
- // invalidate the paste even if it restores identical draft text.
- if(a.pasteId && window.__wgPasteId!==a.pasteId)return fail('Composer document changed after paste');
+ if(viewerOpen || dialogs.length || visible('[data-testid=login-button],#challenge-form').length || stop) return waiting;
+ if(a.pasteId&&window.__wgPasteId!==a.pasteId)return fail('Composer document changed after paste');
  if(document.visibilityState==='hidden')return {background:true};
  // Traverse open shadow trees, including a nested editor in a web component.
  const parentOf=e=>e.assignedSlot||e.parentElement||e.getRootNode?.().host||null;
@@ -771,7 +1027,7 @@ DOM = r"""function inspectComposer(a) {
  // Controls can mount one render later than the editable element.
  if(!root)return {scopePending:true,notice:alerts,dialogText};
  const bs=actions(root);
- const scoped=(selector)=>deep(selector,root).filter(shown);
+ const scoped=selector=>deep(selector,root).filter(e=>rendered(e)&&!within(ed,e)&&!inUploadPopup(e));
  // The expanded pill can have an additional icon in the top right corner.
  const bottomRow=bs.filter(b=>edge(b,root,false)&&rect(root).bottom-rect(b).bottom<72);
  const rightmost=(bottomRow.length?bottomRow:bs).slice().sort((x,y)=>rect(y).right-rect(x).right)[0];
@@ -785,12 +1041,10 @@ DOM = r"""function inspectComposer(a) {
    const rgb=(style.backgroundColor||'').match(/[\d.]+/g);
    const blue=rgb&&Number(rgb[2])>Number(rgb[0])+35&&Number(rgb[2])>Number(rgb[1])+20;
    const filled=!['transparent','rgba(0, 0, 0, 0)'].includes(style.backgroundColor);
-   if(a.before&&signature(b)!==a.before)
-     return blue||(filled&&rect(b).width<=72)||b.matches('[data-variant=primary],[class*=primary i]');
+   if(!(blue||(a.before&&signature(b)!==a.before&&filled&&rect(b).width<=72)))return false;
    // A restored draft can start with an anonymous blue arrow already present.
    // Require a centered tip, broad shoulders and a narrow vertical stem.
-   if(!blue)return false;
-   const paths=all('svg path,svg polyline,svg line',b);
+   const paths=all('svg path,svg polyline,svg line',b).filter(p=>typeof p.getTotalLength==='function');
    const points=[];
    for(const path of paths){
      const length=path.getTotalLength();
@@ -808,129 +1062,82 @@ DOM = r"""function inspectComposer(a) {
      points.some(p=>p.x>left+w*0.9&&p.y<top+h*0.68);
 
  };
- const thumbs=scoped('img').filter(i=>i.width>=24&&i.height>=24);
- const remove=bs.filter(b=>/remove|discard|delete attachment|हटाएं/.test(label(b)));
- const chips=scoped('[data-testid="attachment"],[data-testid^="attachment-preview"],[data-testid="file-preview"],[data-file-id]').filter(e=>!e.matches(buttons));
- const busy=root.matches(progress)||scoped(progress).length;
- // Some builds clear the native input and expose only a nameless preview.
- // Detached choosers may expose no filename and Remove can be hover-only.
- const fields=chips.map(e=>e.textContent||'').concat(
-   deep('[title],[aria-label],[data-filename],[data-file-name],img',root)
-    .filter(e=>!ed.contains(e))
-    .map(e=>['title','aria-label','data-filename','data-file-name','alt']
-        .map(k=>e.getAttribute(k)||'').join(' ')));
- const files=fields.join(' ').match(/IMG_(?:[0-9]{2,})_[\p{L}\p{N}\p{M}_]+\.png\b|IMG[-_]\d+\.png\b/giu)||[];
+ const chipSelector='[data-testid="attachment"],[data-testid^="attachment-preview"],[data-testid="file-preview"],[data-file-id]';
+ const chips=scoped(chipSelector).filter(e=>!e.matches(buttons)&&!e.parentElement?.closest(chipSelector));
+ const thumbs=scoped('img').filter(i=>i.width>=24&&i.height>=24&&!i.closest('[role=menu],button[aria-label*=model i]'));
+ const remove=actions(root).filter(b=>/^(?:remove|discard|delete (?:attachment|file)|हटाएं)(?:\s|$)/i.test(nameOf(b))
+   &&!/background|\bbg\b|tool|mode|draft/i.test(nameOf(b))&&enabled(b));
+ const busy=!!(root.matches(progress)||scoped(progress).length);
  const empty=!remove.length&&!thumbs.length&&!chips.length;
- const nativeNames=window.__wgUploadNames||[];
- const names=files.concat(nativeNames);
- const identity=!names.length || names.every(f=>f===a.anchorName);
- const preview=(thumbs.length===1 && thumbs[0].complete && thumbs[0].naturalWidth>0) ||
-     chips.length>=1;
- const attached=a.ref ? preview && !busy && identity : empty;
+ const fields=chips.map(e=>e.textContent||'').concat(
+    deep('[title],[aria-label],[data-filename],[data-file-name],img',root)
+     .filter(e=>!within(ed,e)&&!inUploadPopup(e)&&rendered(e))
+     .map(e=>['title','aria-label','data-filename','data-file-name','alt'].map(k=>e.getAttribute(k)||'').join(' ')));
+ const files=fields.join(' ').match(/IMG_(?:[0-9]{2,})_[\p{L}\p{N}\p{M}_]+\.png\b|IMG[-_]\d+\.png\b/giu)||[];
+ const upload=window.__wgUpload;
+ const identity=!!(a.uploadId&&upload?.token===a.uploadId&&upload.names?.length===1&&
+   upload.names[0]===a.anchorName&&files.every(f=>f===a.anchorName));
+ const preview=(thumbs.length===1?thumbs[0].complete&&thumbs[0].naturalWidth>0:chips.length===1)&&
+    thumbs.length<=1&&chips.length<=1&&remove.length<=1;
+ const attached=a.ref?preview&&!busy&&identity:empty;
+ if(a.uploadId&&a.op!=='cleanup'&&/upload failed|failed to upload|could not upload|error uploading/i.test(alerts+' '+root.innerText))
+   return fail('Reference upload failed');
+ if(a.op!=='cleanup'&&a.uploadId&&a.ref&&upload?.token===a.uploadId&&upload.names&&!identity)
+   return fail('Reference upload identity mismatch');
  const read=node=>{
    if(node.nodeType===3)return node.data;
    if(node.nodeName==='BR')return node.classList.contains('ProseMirror-trailingBreak')||node.parentNode.childNodes.length===1?'':'\n';
+   if(node.matches?.('[aria-hidden=true],.placeholder,[hidden],script,style'))return '';
    let s='',prev=false;
    for(const child of node.childNodes){
      const block=/^(P|DIV|LI)$/.test(child.nodeName);
      if(child.previousSibling&&(block||prev))s+='\n';
-     s+=read(child); prev=block;
+     s+=read(child);prev=block;
    }
    return s;
  };
- // Read every representation, not just the node that originally received focus.
- const normalize=s=>String(s||'').replace(/\u00a0/g,' ').replace(/\r\n?/g,'\n');
- const cleanLines=s=>normalize(s).replace(/\n+$/,'');
- const expected=cleanLines(a.text);
- const tail=normalize(a.tail);
- const matches=s=>s.length>=0.99*expected.length&&s.includes(tail)&&s===expected;
  const tag=e=>e.tagName+'#'+(e.id||'(no id)');
  const area=ed.tagName==='TEXTAREA';
- const pool=new Set([ed].concat(deep(holders,root)));
- if(focus&&within(root,focus)&&(focus.isContentEditable||focus.matches(holders)))pool.add(focus);
- const entries=[];
- const add=(e,kind,raw,usable=true)=>{
-   const value=cleanLines(raw);
-   entries.push({e,kind,value,usable,match:usable&&matches(value)});
- };
- for(const e of pool){
-   const live=rendered(e)&&!e.closest('button,[role=button],[data-message-author-role]');
-   if(e.tagName==='TEXTAREA'){
-     add(e,'value',e.value,live&&interactive(e));
-   }else{
-     add(e,'tree',read(e),live);
-     add(e,'innerText',e.innerText,live);
-     add(e,'textContent',e.textContent,live);
-     if(e.editContext)add(e,'editContext',e.editContext.text,live);
-   }
- }
- // Strip controls from the fallback, retaining the original draft's internal spacing.
- const omit='button,[role=button],svg,script,style,[role=menu],[role=toolbar],'+
-     '[aria-hidden=true],[hidden],[data-file-id],[data-testid^=attachment],[data-testid=file-preview]';
- const labels=new Set(bs.concat(chips).map(e=>(e.innerText||'').trim()).filter(Boolean));
- const stripLabels=raw=>{
-   const lines=normalize(raw).split('\n');
-   while(lines.length&&(!lines[0]||labels.has(lines[0].trim())))lines.shift();
-   while(lines.length&&(!lines.at(-1)||labels.has(lines.at(-1).trim())))lines.pop();
-   return lines.join('\n');
- };
- const draftText=n=>{
-   if(n.nodeType===3)return n.data;
-   if(n.nodeType===1){
-     if(n.matches(omit)||n.tagName==='TEXTAREA')return '';
-     const css=getComputedStyle(n);
-     if(css.display==='none'||css.visibility==='hidden'||Number(css.opacity)===0)return '';
-     if(n.nodeName==='BR')return n.classList.contains('ProseMirror-trailingBreak')?'':'\n';
-   }
-   const container=n.shadowRoot||n;
-   let text='',block=false;
-   for(const child of container.childNodes){
-     const part=draftText(child);
-     if(!part)continue;
-     const current=/^(P|DIV|LI)$/.test(child.nodeName);
-     if(text&&(block||current)&&!text.endsWith('\n'))text+='\n';
-     text+=part;block=current;
-   }
-   return text;
- };
- add(root,'root-tree',draftText(root));
- add(root,'root-innerText',stripLabels(root.innerText));
- const best=entries.filter(r=>r.usable).sort((x,y)=>Number(y.match)-Number(x.match)||y.value.length-x.value.length)[0];
- const value=best?.value||'';
- const exact=!!best?.match;
- const editorTag=(best?.e||ed).tagName, editorId=(best?.e||ed).id||'(no id)';
- const source=best?tag(best.e)+'/'+best.kind:'none';
- const sizes=entries.map(r=>tag(r.e)+'/'+r.kind+'='+r.value.length+(r.usable?'':'(hidden)')).join(', ');
- const editable=focus&&within(root,focus)&&interactive(focus)?focus:ed;
+ const editable=ed;
+ // Only the live editor can verify a draft. Wrapper text, hidden mirrors and
+ // trimmed/normalized Unicode must not turn a partial paste into a valid send.
+ const value=String(area?ed.value:ed.editContext?.text??read(ed)).replace(/\r\n?/g,'\n');
+ const exact=value===a.text;
+ const hasDraft=!!value;
+ const source=tag(ed)+(area?'/value':ed.editContext?'/editContext':'/tree');
  const sends=bs.filter(explicit);
  const send=sends.length===1?sends[0]:
      (!sends.length&&exact&&value.trim()&&primary(rightmost)?rightmost:null);
- const ready=!!(enabled(send)&&attached&&!busy&&!/upload failed|failed to upload|could not upload|error uploading/i.test(alerts+' '+root.innerText));
+ const canSend=!!(enabled(send)&&attached&&!busy&&onScreen(send)&&hit(send));
  if(a.op==='input'){
    if(!empty||busy)return fail('Composer not clear before upload');
    for(const el of deep('[data-wg-file],[data-wg-plus]')){
       el.removeAttribute('data-wg-file');el.removeAttribute('data-wg-plus');
    }
-   window.__wgUploadNames=[];
-   if(window.__wgWatchFile)document.removeEventListener('change',window.__wgWatchFile,true);
-   window.__wgWatchFile=event=>{
-     const field=event.target;
-     if(!field.matches('input[type=file]'))return;
-     window.__wgUploadNames=Array.from(field.files||[],f=>f.name);
-     document.removeEventListener('change',window.__wgWatchFile,true);
+   const request={token:a.uploadId,names:null};
+   window.__wgUpload=request;
+   window.__wgWatchInput=(field,id)=>{
+     if(!id||id!==request.token||window.__wgUpload!==request||!field.matches('input[type=file]')||
+         !enabled(field)||field.hasAttribute('capture'))return false;
+     const remember=()=>{
+       if(window.__wgUpload===request&&!request.names)
+         request.names=Array.from(field.files||[],f=>f.name);
+     };
+     field.addEventListener('input',remember,{capture:true,once:true});
+     field.addEventListener('change',remember,{capture:true,once:true});
+     return true;
    };
-   document.addEventListener('change',window.__wgWatchFile,true);
    const inputs=deep('input[type=file]').filter(e=>enabled(e)&&clean(e)&&!e.hasAttribute('capture')&&
      (!e.accept||/(?:^|,)\s*(?:image\/(?:\*|png)|\.png|\*\/\*)\s*(?:,|$)/i.test(e.accept)));
    const local=inputs.filter(e=>within(root,e));
    const marked=local.filter(e=>/upload|attach|composer|photos/i.test(e.id+' '+label(e)));
    const target=local.length===1?local[0]:marked.length===1?marked[0]:null;
-   const useInput=e=>{e.setAttribute('data-wg-file','yes');return {input:true}};
-   if(target){
-     const tree=target.getRootNode?.();
-     if(tree&&tree!==document)tree.addEventListener('change',window.__wgWatchFile,{capture:true,once:true});
-     return useInput(target);
-   }
+   const useInput=e=>{
+     if(!window.__wgWatchInput(e,a.uploadId))return fail('Invalid scoped file input');
+     e.setAttribute('data-wg-file','yes');
+     return {input:true};
+   };
+   if(target)return useInput(target);
    // Only the composer action row can supply the attach button.
    const pill=rect(root);
    const plus=bs.filter(b=>{
@@ -952,7 +1159,12 @@ DOM = r"""function inspectComposer(a) {
  if(a.op==='uploadFocus'){
    editable.focus({preventScroll:true});
    const live=active();
-   return {focused:!!(document.hasFocus()&&live&&within(root,live)&&interactive(live))};
+   if(!document.hasFocus()||live!==ed||!interactive(live))return {focused:false};
+   // Prevent an unhandled Ctrl+U from opening a view-source tab in Brave.
+   const preventSource=e=>{if(e.ctrlKey&&e.key.toLowerCase()==='u')e.preventDefault()};
+   window.addEventListener('keydown',preventSource);
+   setTimeout(()=>window.removeEventListener('keydown',preventSource),1500);
+   return {focused:true};
  }
  if(a.op==='native'){
    for(const node of deep('[data-wg-edit]'))node.removeAttribute('data-wg-edit');
@@ -963,72 +1175,73 @@ DOM = r"""function inspectComposer(a) {
  }
  if(a.op==='focused'){
    const live=active();
-   const good=live&&within(root,live)&&interactive(live);
+   const good=document.hasFocus()&&live===ed&&interactive(live)&&
+       (!a.pasteId||live.getAttribute('data-wg-edit')===a.pasteId);
    return {focused:!!good,source:good?tag(live):'none'};
  }
- if(a.op==='paste'){
-   const before=signature(rightmost);
-   try{
-     ed.focus();
-     const actual=active();
-     if(actual&&!within(root,actual))return {retryNative:true};
-     if(area){
-       const set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
-       set.call(ed,''); set.call(ed,a.text);
-       ed.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste',data:a.text}));
-     }else{
-       const select=()=>{const range=document.createRange();range.selectNodeContents(ed);
-         const sel=getSelection();sel.removeAllRanges();sel.addRange(range)};
-       select();document.execCommand('delete',false);select();
-       const dt=new DataTransfer();dt.setData('text/plain',a.text);
-       const event=new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true});
-       if(ed.dispatchEvent(event)&&!document.execCommand('insertText',false,a.text))return {retryNative:true};
-     }
-   }catch(err){return {retryNative:true}}
-   const pasteId=crypto.randomUUID();
-   window.__wgPasteId=pasteId;
-   const current=active()||ed;
-   return {pasted:true,before,pasteId,editorTag:current.tagName,editorId:current.id||'(no id)'};
+ if(a.op==='clearDraft'){
+   ed.focus({preventScroll:true});
+   if(!document.hasFocus()||active()!==ed)return {cleared:false};
+   if(area){
+     const set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
+     set.call(ed,'');
+     ed.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));
+   }else{
+     const range=document.createRange(),selection=getSelection();
+     range.selectNodeContents(ed);
+     selection.removeAllRanges();
+     selection.addRange(range);
+     document.execCommand('delete',false);
+   }
+   return {cleared:true};
  }
- const safe=ready&&exact&&!alerts.match(/upload failed|failed to upload|too many requests|rate limit/i);
- if(a.op==='guard')return {allow:!!safe&&send===a.target};
+ if(a.op==='cleanup'&&!busy&&remove.length){
+   // Removing one attachment can remount the entire composer.
+   remove[0].click();
+   return {removed:true};
+ }
+ if(a.op==='cleanup'&&!busy&&!empty){
+   for(const el of deep('[data-wg-preview]'))el.removeAttribute('data-wg-preview');
+   const target=thumbs[0]||chips[0];
+   if(target){
+     target.setAttribute('data-wg-preview','yes');
+     return {preview:true};
+   }
+ }
+ const safe=canSend&&exact&&!alerts.match(/too many requests|rate limit/i);
+ if(a.op==='guard')return {allow:!!safe&&send===a.target,capture:captureTurn};
  if(a.op==='send'&&safe){
    if(!a.pasteId||a.pasteId!==window.__wgPasteId)return fail('Missing or stale paste identity');
    if(sends.length===1){
+     captureTurn();
      delete window.__wgPasteId;
      send.click();
      return {clicked:true};
    }
-   // Playwright performs the pointer click on an unlabeled primary arrow.
-   // Re-run the gate at click time in case the component changed during hover.
    send.setAttribute('data-wg-submit',a.pasteId);
    window.__wgClickResult=null;
    const guard=event=>{
-     if(!event.composedPath().includes(send))return;
-     window.removeEventListener('click',guard,true);
      let allow=false;
      try{
-       const args=Object.assign({},a,{op:'guard',target:send});
-       allow=window.__wgPasteId===a.pasteId&&inspectComposer(args).allow===true;
-     }catch(err){allow=false}
+       const current=inspectComposer({...a,op:'guard',target:send});
+       allow=event.composedPath().includes(send)&&window.__wgPasteId===a.pasteId&&current.allow===true;
+       if(allow)current.capture();
+     }catch{allow=false}
      if(!allow){event.preventDefault();event.stopImmediatePropagation()}
      window.__wgClickResult=allow?a.pasteId:'blocked';
      delete window.__wgPasteId;
+     window.__wgCancelSubmit();
+   };
+   window.__wgCancelSubmit=()=>{
+     window.removeEventListener('click',guard,true);
      send.removeAttribute('data-wg-submit');
+     delete window.__wgCancelSubmit;
    };
    window.addEventListener('click',guard,true);
-   setTimeout(()=>window.removeEventListener('click',guard,true),10000);
    return {locatorSend:true};
  }
- const hasDraft=entries.some(r=>r.usable&&!r.kind.startsWith('root-')&&r.value.trim());
- let removable=remove;
- if(a.op==='cleanup'){
-   for(const el of deep('[data-wg-remove]'))el.removeAttribute('data-wg-remove');
-   removable=deep(buttons,root).filter(b=>/remove|discard|delete attachment|हटाएं/i.test(describe(b)));
-   for(const b of removable)b.setAttribute('data-wg-remove','yes');
- }
- return {editor:true,editorTag,editorId,empty,ready,exact,attached,busy,hasDraft,notice:alerts,dialogText,
-         length:value.length,source,sizes,remove:removable.length};
+ return {editor:true,editorTag:ed.tagName,editorId:ed.id,empty,ready:canSend,exact,attached,busy,hasDraft,
+         notice:alerts,dialogText,length:value.length,source,draftSource:source,draftPreview:value.slice(0,40)};
 }"""
 
 
@@ -1040,28 +1253,117 @@ class Limited(Exception):
     """Explicit rate-limit response."""
 
 
+class SameChat(RuntimeError):
+    """This tab landed on the conversation the other tab owns."""
+
+
+class AccountSwitched(RuntimeError):
+    """The user switched ChatGPT ID while this tab was working."""
+
+
+class ResultChanged(RuntimeError):
+    """The target was remounted before hover."""
+
+
+class UncertainSend(RuntimeError):
+    """A click may have arrived. Do not submit the same prompt again."""
+
+
+class ViewerStuck(RuntimeError):
+    """The tab must not be used until the bound chat is restored."""
+
+
+class Paused(RuntimeError):
+    """A shared cooldown interrupted composition before Send."""
+
+
+VIEWER_FLAGS = ("bigCount", "hostFound", "downloadsFound", "filteredByPreviousControls",
+                "viewerLabels", "closeCount", "foregroundCount", "covered", "conflicts", "reusedControls")
+
+
+def diagnostics(state):
+    return " ".join(f"{key}={state.get(key, 'unknown')!r}" for key in VIEWER_FLAGS)
+
+
 class Slot:
-    def __init__(self, page, number, cfg, lock, cooldown):
+    def __init__(self, page, number, cfg, lock, cooldown, episode_cids=None):
         self.page = page
         self.name = f"TAB-{number}"
+        self.number = number
         self.cfg = cfg
         self.lock = lock
         self.cooldown = cooldown
-        self.cid = ""
-        self.count = 0
-        self.anchor_name = ""
-        self.text, self.tail, self.ref = "", "", False
-        self.preloaded = False
-        self.resync = False
+        self.episode_cids: Dict[str, str] = {} if episode_cids is None else episode_cids
+        self.switches = 0
+        self.reset()
+
+    def reset(self):
+        self.episode_cids.pop(self.name, None)
+        self.cid, self.count = "", 0
+        self.turn = self.user_id = self.upload_id = ""
+        self.text = self.anchor_name = ""
+        self.ref = self.resync = self.preloaded = self.bound = False
+        self.candidate = ""
+        self.candidate_since = 0.0
+
+    def other_chat(self, cid):
+        return next((name for name, other in self.episode_cids.items()
+                     if cid and name != self.name and other == cid), "")
+
+    def assert_epoch(self, epoch):
+        if epoch != self.switches:
+            raise AccountSwitched(f"{self.name}: account changed during this turn")
+
+    @asynccontextmanager
+    async def transaction(self, epoch, *, sending=False):
+        # Never wait for console input or a cooldown while holding the UI lock.
+        while True:
+            if sending:
+                await self.cooldown.wait(self.name)
+            else:
+                await self.cooldown.resumed.wait()
+            async with self.lock:
+                self.assert_epoch(epoch)
+                if not self.cooldown.resumed.is_set() or (sending and self.cooldown.remaining()):
+                    continue
+                yield
+                return
 
     async def inspect(self, op="state", after=False, **kwargs):
-        args = dict(op=op, id=self.cid, count=self.count, after=after,
-                    text=self.text, tail=self.tail, ref=self.ref, anchorName=self.anchor_name, **kwargs)
-        state = await asyncio.wait_for(self.page.evaluate(DOM, args), 12)
+        if not after and op != "sync" and not self.cooldown.resumed.is_set():
+            raise Paused("Composition paused for an account change")
+        epoch = self.switches
+        page = self.page
+        args = dict(op=op, id=self.cid, count=self.count, after=after, turn=self.turn,
+                    userId=self.user_id, bound=self.bound, text=self.text, ref=self.ref,
+                    uploadId=self.upload_id, anchorName=self.anchor_name, **kwargs)
+        state = await asyncio.wait_for(page.evaluate(DOM, args), 12)
+        self.assert_epoch(epoch)
+        if self.page is not page:
+            raise RuntimeError(f"{self.name}: bound page changed")
+        cid = state.get("cid") or state.get("chat", "")
+        owner = self.other_chat(cid)
+        if owner:
+            raise SameChat(f"{self.name} landed on {owner}'s conversation {cid}")
         if state.get("error"):
-            raise RuntimeError(state["error"])
-        if after and state.get("cid") and (state.get("matched") is True or op == "sync"):
-            self.cid = state["cid"]
+            detail = " " + diagnostics(state) if op == "viewer" else ""
+            raise RuntimeError(state["error"] + detail)
+        if op in ("sync", "dismiss", "viewer"):
+            return state
+        if after and self.cid and cid and cid != self.cid:
+            raise RuntimeError(f"Unexpected chat {cid} (expected cid={self.cid})")
+        if after and state.get("matched") and cid:
+            if not self.cid:
+                # Do not adopt arbitrary /c/ URLs from sync or transient redirects.
+                if cid != self.candidate:
+                    self.candidate, self.candidate_since = cid, time.monotonic()
+                elif time.monotonic() - self.candidate_since >= 1.0:
+                    self.cid = cid
+                    self.episode_cids[self.name] = cid
+                    log(f"{self.name}: own chat locked cid={cid}")
+            if self.cid:
+                self.bound = True
+                self.user_id = state.get("userId") or self.user_id
         notice = state.get("notice", "")
         dialog_text = state.get("dialogText", "")
         if RATE_LIMIT_DIALOG_RE.search(dialog_text):
@@ -1075,18 +1377,18 @@ class Slot:
         return state
 
     async def fresh(self):
-        self.cid, self.count = "", 0
+        if self.cid or self.count:
+            raise RuntimeError(f"{self.name}: refusing to replace an established chat")
         await self.page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
+        self.preloaded = True
 
     async def upload(self, anchor):
-        if not valid(anchor):
+        self.upload_id = uuid.uuid4().hex
+        if not self.ref or anchor.name != self.anchor_name or not valid(anchor):
             raise ValueError("Missing or invalid master reference")
         from playwright.async_api import TimeoutError as PlaywrightTimeout
 
         page = self.page
-        option = page.get_by_text(re.compile(
-            r"^\s*(?:add photos\s*(?:&|and)\s*files|upload from computer)", re.I
-        )).filter(visible=True).first
         row = page.locator(
             '[role=menuitem]:visible, [role=menu] button:visible, [role=menu] label:visible, '
             '[data-radix-popper-content-wrapper] button:visible'
@@ -1100,7 +1402,7 @@ class Slot:
         ).first
 
         async def dismiss_menu():
-            if await expanded.is_visible() or await option.is_visible() or await row.is_visible():
+            if await expanded.is_visible() or await row.is_visible():
                 await page.keyboard.press("Escape")
                 await asyncio.sleep(0.15)
 
@@ -1121,9 +1423,8 @@ class Slot:
                         for _ in range(24):
                             if info.is_done():
                                 break
-                            item = option if await option.is_visible() else row
-                            if await item.is_visible() and not info.is_done():
-                                await item.click(timeout=1800)
+                            if await row.is_visible() and not info.is_done():
+                                await row.click(timeout=1800)
                                 break
                             await asyncio.sleep(0.1)
                     except PlaywrightTimeout:
@@ -1149,7 +1450,14 @@ class Slot:
                     else:
                         if not info.is_done():
                             raise RuntimeError(f"{self.name}: upload shortcut could not focus composer")
-            await (await info.value).set_files(str(anchor), timeout=10000)
+            chooser = await info.value
+            await self.foreground(page)
+            # FileChooser.element can be in Playwright's utility world. Run the
+            # observer in the page world where this upload was authorized.
+            if not await page.evaluate("([e,id]) => window.__wgWatchInput?.(e,id) === true",
+                                       [chooser.element, self.upload_id]):
+                raise RuntimeError("Upload chooser no longer belongs to the composer")
+            await chooser.set_files(str(anchor), timeout=10000)
         finally:
             with suppress(Exception):
                 await dismiss_menu()
@@ -1157,7 +1465,7 @@ class Slot:
     async def foreground(self, bound):
         if self.page is not bound or bound.is_closed():
             raise RuntimeError(f"{self.name}: bound tab changed or closed. Nothing sent.")
-        await self.page.bring_to_front()
+        await bound.bring_to_front()
         visible = await self.page.wait_for_function(
             "() => document.visibilityState === 'visible'", timeout=5000, polling=100)
         await visible.dispose()
@@ -1167,55 +1475,59 @@ class Slot:
     async def clear_draft(self, bound):
         # Reuse the same scoped keyboard and focus checks as prompt insertion.
         await self.native_paste(bound, clear_only=True)
-        for _ in range(12):
-            await asyncio.sleep(0.15)
-            state = await self.inspect()
-            if state.get("editor") and not state.get("hasDraft"):
-                return
-        raise RuntimeError(f"{self.name}: restored draft did not clear")
+        state = {}
+        for round_no in range(2):
+            for _ in range(12):
+                await asyncio.sleep(0.15)
+                state = await self.inspect()
+                if state.get("editor") and not state.get("hasDraft"):
+                    return
+            if round_no == 0:
+                # Ctrl+A + Backspace left text: press Delete, then clear the same editor in the DOM.
+                await self.foreground(bound)
+                if (await self.inspect("focused")).get("focused"):
+                    await self.page.keyboard.press("Delete")
+                await self.inspect("clearDraft")
+        raise RuntimeError(f"{self.name}: restored draft did not clear "
+                           f"(source={state.get('draftSource') or state.get('source', '-')}, "
+                           f"left={state.get('draftPreview', '')!r})")
 
     async def clear_composer(self, bound):
         await self.foreground(bound)
-        for _ in range(20):
+        stable = 0
+        for _ in range(60):
             state = await self.inspect("cleanup")
-            if state.get("busy"):
-                await asyncio.sleep(0.25)
-                continue
-            if state.get("remove"):
-                controls = self.page.locator('[data-wg-remove=yes]')
-                if await controls.count():
-                    with suppress(Exception):
-                        await controls.evaluate_all("(els) => els.forEach(el => el.click())")
+            if state.get("background"):
+                await self.foreground(bound)
+            elif state.get("preview"):
+                await bound.locator('[data-wg-preview=yes]').hover(timeout=2000)
+            elif state.get("editor") and not state.get("busy"):
+                if state.get("hasDraft"):
+                    await self.clear_draft(bound)
+                elif state.get("empty"):
+                    stable += 1
+                    if stable >= 2:
+                        return
                     await asyncio.sleep(0.25)
                     continue
-            if state.get("hasDraft"):
-                await self.clear_draft(bound)
-                continue
-            if state.get("editor") and state.get("empty"):
-                return
+            stable = 0
             await asyncio.sleep(0.25)
         raise RuntimeError(f"{self.name}: composer did not clear")
 
     async def clean_start(self):
+        # Let hydration finish before clearing a restored draft or uploading.
         await self.foreground(self.page)
-        # Hydration can restore a saved draft after the first empty render.
-        empty_samples = 0
+        stable = 0
         for _ in range(32):
             await asyncio.sleep(0.25)
             state = await self.inspect()
+            stable = stable + 1 if state.get("editor") and not state.get("busy") else 0
+            if stable >= 6:
+                if not state.get("empty") or state.get("hasDraft"):
+                    await self.clear_composer(self.page)
+                return
             if state.get("dialogText"):
                 return
-            if not state.get("editor") or state.get("busy"):
-                empty_samples = 0
-                continue
-            if state.get("hasDraft"):
-                await self.clear_draft(self.page)
-                empty_samples = 0
-                continue
-            empty_samples += 1
-            if empty_samples >= 6:
-                return
-        # Login may still be pending. send() rechecks the editor before upload.
 
     async def native_paste(self, bound, *, clear_only=False):
         """Use browser input on this tab only. No OS clipboard and no Enter."""
@@ -1246,62 +1558,55 @@ class Slot:
     async def click_primary(self, bound, token):
         if self.page is not bound or bound.is_closed():
             raise RuntimeError(f"{self.name}: primary button tab changed")
-        button = self.page.locator(f'[data-wg-submit="{token}"]')
-        await button.click(timeout=5000)
-        confirmed = await self.page.evaluate("id => window.__wgClickResult === id", token)
-        if not confirmed:
-            raise RuntimeError(f"{self.name}: primary click unconfirmed. Inspect the tab before resuming.")
+        try:
+            await bound.locator(f'[data-wg-submit="{token}"]').click(timeout=5000)
+            if not await bound.evaluate("id => window.__wgClickResult === id", token):
+                raise UncertainSend(f"{self.name}: primary click was not confirmed")
+        finally:
+            with suppress(Exception):
+                await bound.evaluate("() => window.__wgCancelSubmit?.()")
 
-    async def send(self, anchor):
-        self.anchor_name = anchor.name if self.ref else ""
-        # Never retry a click, including when its acknowledgement is lost.
-        async with self.lock:
-            recovering = self.resync
-            await self.cooldown.wait(self.name)
-            if self.page.is_closed():
-                self.page = await self.page.context.new_page()
-                self.preloaded = False
-                if self.cid:
-                    await self.page.goto(HOME + "c/" + self.cid, wait_until="domcontentloaded", timeout=60000)
-                    self.resync = True
-            bound = self.page
-            if self.resync and (self.cid or self.count):
-                # Only reconcile on the bound conversation, never on an empty loading page.
-                await self.foreground(bound)
-                if self.cid:
-                    with suppress(Exception):
-                        await bound.wait_for_load_state("domcontentloaded", timeout=5000)
-                transient_until = 0.0
-                for _ in range(40):
-                    try:
-                        current = await self.inspect("sync", after=True)
-                        transient_until = 0.0
-                    except Exception as exc:
-                        err_msg = str(exc)
-                        if "Execution context was destroyed" in err_msg or "navigation" in err_msg:
-                            if not transient_until:
-                                transient_until = time.monotonic() + 5
-                            if time.monotonic() < transient_until:
-                                await asyncio.sleep(0.25)
-                                continue
-                        raise
-                    if current.get("cid"):
-                        self.cid = current["cid"]
-                        self.count = max(self.count, current.get("users", 0))
-                        self.resync = False
-                        break
-                    href = (current.get("href") or "").split("?", 1)[0].rstrip("/")
-                    if href == HOME.rstrip("/"):
-                        self.cid, self.count, self.resync = "", 0, False
-                        break
-                    await asyncio.sleep(0.25)
-                else:
-                    raise RuntimeError(f"{self.name}: could not restore the episode conversation")
-            if not self.cid and not self.count and not self.preloaded:
-                await self.fresh()
-                await self.clean_start()
+    async def restore(self):
+        if self.page.is_closed():
+            self.page = await self.page.context.new_page()
             self.preloaded = False
+            self.resync = True
+        if self.cid:
+            expected = HOME + "c/" + self.cid
+            if self.resync or self.page.url.split("?", 1)[0].rstrip("/") != expected:
+                await self.page.goto(expected, wait_until="domcontentloaded", timeout=60000)
+            current = await self.inspect("sync")
+            if current.get("cid") != self.cid:
+                raise RuntimeError(f"Could not restore {self.name} (expected cid={self.cid})")
+            if current.get("viewer"):
+                await self.close_viewer(self.page)
+        elif self.count:
+            # A fast explicit limit may arrive before the first redirect settles.
+            current = await self.inspect("sync")
+            if current.get("cid") and current["cid"] == self.candidate:
+                self.cid = current["cid"]
+                self.episode_cids[self.name] = self.cid
+            elif current["href"].split("?", 1)[0] == HOME and not current["users"] and self.resync:
+                self.count = 0
+                self.preloaded = True
+            else:
+                raise UncertainSend(f"{self.name}: cannot safely recover the first conversation")
+        elif not self.preloaded:
+            await self.fresh()
+        self.preloaded = self.resync = False
+
+    async def send(self, anchor, epoch=None):
+        if epoch is None:
+            epoch = self.switches
+        async with self.transaction(epoch, sending=True):
+            self.anchor_name = anchor.name if self.ref else ""
+            self.upload_id = ""
+            recovering = self.resync
+            await self.restore()
+            bound = self.page
             await self.foreground(bound)
+            if not self.cid:
+                await self.clean_start()
             missing_since = None
             modal_reported = False
             async with asyncio.timeout(float(self.cfg["composer_wait_sec"])):
@@ -1322,15 +1627,21 @@ class Slot:
                     if st.get("editor") and not st["busy"]:
                         break
                     await asyncio.sleep(0.5)
-            if recovering or not st["empty"] or st.get("hasDraft"):
+            if recovering or not st.get("empty") or st.get("hasDraft"):
                 await self.clear_composer(bound)
                 st = await self.inspect()
-            if not st["empty"]:
-                raise RuntimeError("Unexpected attachment before composing")
-            if self.ref and st.get("hasDraft"):
-                await self.clear_draft(bound)
+            if not st.get("editor") or not st.get("empty") or st.get("hasDraft") or st.get("busy"):
+                raise RuntimeError("Unexpected draft or attachment before composing")
             if self.ref:
                 await self.upload(anchor)
+                async with asyncio.timeout(90):
+                    while True:
+                        st = await self.inspect()
+                        if st.get("background"):
+                            await self.foreground(bound)
+                        if st.get("attached") and not st.get("busy"):
+                            break
+                        await asyncio.sleep(0.25)
             before = None
             expected_units = len(self.text.encode("utf-16-le")) // 2
             for attempt in range(1, 4):
@@ -1368,7 +1679,7 @@ class Slot:
                             f"paste={pasted.get('editorTag')}#{pasted.get('editorId')} "
                             f"live={st.get('editorTag', 'missing')}#{st.get('editorId', '-')} "
                             f"live UTF-16 units={st.get('length', 0)} expected={expected_units} "
-                            f"source={st.get('source', '-')} candidates={st.get('sizes', '-')}")
+                            f"source={st.get('source', '-')}")
                         break
                     misses = 0
                     if (attempt < 3 and time.monotonic() - start > 6 and
@@ -1377,40 +1688,36 @@ class Slot:
                         break
                     stable = stable + 1 if st.get("ready") else 0
                     if stable >= 3:
-                        await self.cooldown.wait(self.name)
                         await self.foreground(bound)
-                        check = await self.inspect("send", **binding)
-                        if check.get("locatorSend"):
-                            await self.click_primary(bound, binding["pasteId"])
-                            check = {"clicked": True}
+                        if self.cooldown.remaining() or not self.cooldown.resumed.is_set():
+                            raise Paused("Cooldown started before Send")
+                        try:
+                            check = await self.inspect("send", **binding)
+                            if check.get("locatorSend"):
+                                await self.click_primary(bound, binding["pasteId"])
+                                check = {"clicked": True}
+                        except (Limited, ConversationTooLong, SameChat, Paused):
+                            raise
+                        except Exception as exc:
+                            raise UncertainSend(f"{self.name}: no Send acknowledgement. {exc}") from exc
                         if check.get("clicked"):
                             self.count += 1
-                            log(f"{self.name}: sent once, verified {len(self.text)} characters "
-                                f"via {st.get('source', 'editor')}")
-                            if self.count == 1:
-                                # Hold the UI lock until the turn-1 redirect UUID settles.
-                                settle_deadline = time.monotonic() + 8
-                                settled_cid = ""
-                                stable_since = 0.0
-                                while time.monotonic() < settle_deadline:
-                                    current = await self.inspect("sync", after=True)
-                                    cid = current.get("cid") or ""
-                                    users = current.get("users", 0)
-                                    if cid and users >= 1:
-                                        if cid != settled_cid:
-                                            settled_cid = cid
-                                            stable_since = time.monotonic()
-                                        elif time.monotonic() - stable_since >= 1.0:
-                                            self.cid = cid
-                                            self.count = max(self.count, users)
-                                            break
-                                    else:
-                                        settled_cid = ""
-                                        stable_since = 0.0
-                                    await asyncio.sleep(0.25)
+                            self.turn = binding["pasteId"]
+                            self.bound, self.user_id = False, ""
+                            log(f"{self.name}: sent once, verified {len(self.text)} characters via {st['source']}")
+                            # The first user bubble and conversation must agree before
+                            # the other tab can acquire this conversation id.
+                            if not self.cid:
+                                until = time.monotonic() + 12
+                                while time.monotonic() < until and not self.cid:
+                                    try:
+                                        await self.inspect(after=True)
+                                    except Exception as exc:
+                                        if not transient_navigation(exc):
+                                            raise
+                                    if not self.cid:
+                                        await asyncio.sleep(0.25)
                             return
-                        # An explicit no-click result may be a transient DOM change.
-                        # A lost acknowledgement raises instead of submitting again.
                         stable = 0
                 else:
                     raise TimeoutError(f"Upload or Send not ready, nothing sent. "
@@ -1419,294 +1726,505 @@ class Slot:
                                        f"UTF-16 units={st.get('length')}")
             raise ValueError("Integrity gate failed after 3 attempts, nothing sent")
 
-    async def download(self, result, folder):
-        async with self.lock:
-            await self.page.bring_to_front()
-            target = self.page.locator('[data-wg-result=active]')
-            await target.hover(timeout=6000)
-            key = result["key"]
+    async def close_viewer(self, page):
+        """Dismiss and verify the bound chat, including asynchronous portal teardown."""
+        if page is not self.page or page.is_closed():
+            raise ViewerStuck(f"{self.name}: page closed during viewer cleanup")
+        state = {}
+        for phase in range(2):
+            if phase:
+                log(f"{self.name}: viewer did not close cleanly. Restoring cid={self.cid}")
+                await page.goto(HOME + "c/" + self.cid, wait_until="domcontentloaded", timeout=60000)
+            stable = 0
+            clicked = escaped = False
+            for i in range(36):
+                state = await self.inspect("dismiss", True)
+                if not state["open"] and state["chatBack"]:
+                    stable += 1
+                    if stable >= 4:
+                        await page.evaluate("""() => {
+                            delete window.__wgViewer;
+                            for(const b of document.querySelectorAll('[data-wg-close]'))
+                                b.removeAttribute('data-wg-close');
+                        }""")
+                        return
+                else:
+                    stable = 0
+                    if state["close"] and not clicked:
+                        clicked = True
+                        try:
+                            await page.locator('[data-wg-close=yes]').click(timeout=2000)
+                        except Exception as exc:
+                            log(f"{self.name}: Close viewer click failed ({short_err(exc)})")
+                    elif state["open"] and not escaped and (not clicked or i >= 6):
+                        escaped = True
+                        await page.keyboard.press("Escape")
+                await asyncio.sleep(0.18)
+        raise ViewerStuck(f"{self.name}: cannot verify closed viewer in cid={self.cid}, state={state}")
+
+    async def download(self, result, folder, epoch=None):
+        if epoch is None:
+            epoch = self.switches
+        key = result["key"]
+        if not self.cid or result.get("cid") != self.cid or not self.bound:
+            raise RuntimeError("Download has no confirmed turn and conversation")
+        async with self.transaction(epoch):
+            page = self.page
+            await self.foreground(page)
             viewer = False
+            owner_labels = ""
+            action = {}
+            failure = None
+
+            async def click(kind, token):
+                locator = page.locator(f'[data-wg-{kind}="{token}"]')
+                try:
+                    await locator.click(timeout=6000)
+                    if not await page.evaluate("t => window.__wgClicked === t", token):
+                        raise RuntimeError(f"Rejected stale {kind} click")
+                finally:
+                    with suppress(Exception):
+                        await page.evaluate("() => window.__wgDisarm?.()")
+
             try:
-                for _ in range(6):
+                # Reacquire the current card after other-tab activity or virtualization.
+                current = await self.inspect(after=True)
+                if current.get("key") != key:
+                    raise ResultChanged("The card changed before hover")
+                target = page.locator(f'[data-wg-result="{key}"]')
+                await target.scroll_into_view_if_needed(timeout=6000)
+                await target.hover(timeout=6000)
+                for _ in range(5):
                     await asyncio.sleep(0.25)
                     action = await self.inspect("download", True, key=key)
+                    owner_labels = action.get("ownerLabels", owner_labels)
                     if action.get("button"):
                         break
                 else:
                     action = await self.inspect("openViewer", True, key=key)
+                    owner_labels = action.get("ownerLabels", owner_labels)
                     if action.get("viewer"):
-                        await target.click(timeout=5000)
+                        # Arm cleanup before the click. Even a click timeout can open the portal.
                         viewer = True
-                        for _ in range(24):
-                            await asyncio.sleep(0.5)
+                        await click("open", action["token"])
+                        deadline = time.monotonic() + 25
+                        while time.monotonic() < deadline:
+                            await asyncio.sleep(0.25)
                             action = await self.inspect("viewer", True, key=key)
                             if action.get("button"):
                                 break
                 if not action.get("button"):
-                    raise RuntimeError("No confirmed official Download button for this image. Nothing saved.")
-                control = self.page.locator('[data-wg-download=active]')
+                    raise RuntimeError("No confirmed official Download button for this image")
                 log(f"{self.name}: clicking official Download ({'viewer' if viewer else 'hover'})")
-                async with self.page.expect_download(timeout=30000) as event:
-                    await control.click(timeout=5000)
+                async with page.expect_download(timeout=45000) as event:
+                    await click("download", action["token"])
                 download = await event.value
+                # Keep the viewer alive until Chromium has finished transferring the file.
+                with tempfile.TemporaryDirectory(dir=folder) as work:
+                    tmp = Path(work) / "original.part"
+                    try:
+                        await asyncio.wait_for(download.save_as(str(tmp)), 300)
+                        error = await asyncio.wait_for(download.failure(), 10)
+                        if error:
+                            raise OSError(f"Browser download failed: {error}")
+                        data = tmp.read_bytes()
+                        png, w, h = await asyncio.to_thread(decode, data)
+                        if w < result["w"] or h < result["h"]:
+                            raise ValueError(f"Download {w}x{h} smaller than the generated result")
+                        return png
+                    except BaseException:
+                        with suppress(Exception):
+                            await asyncio.wait_for(download.cancel(), 5)
+                        raise
+            except (Limited, SameChat, ConversationTooLong, ResultChanged):
+                raise
+            except Exception as exc:
+                detail = str(exc)
+                if "bigCount=" not in detail:
+                    detail += f" ownerLabels=[{owner_labels}] " + diagnostics(action)
+                failure = RuntimeError(detail)
+                raise failure from exc
             finally:
                 if viewer:
-                    with suppress(Exception):
-                        await self.page.keyboard.press("Escape")
-        with tempfile.TemporaryDirectory(dir=folder) as work:
-            tmp = Path(work) / "image.part"
-            try:
-                await asyncio.wait_for(download.save_as(str(tmp)), 300)
-                return tmp.read_bytes()
-            except BaseException:
-                with suppress(Exception):
-                    await asyncio.wait_for(download.cancel(), 5)
-                raise
+                    try:
+                        await self.close_viewer(page)
+                    except Exception as exc:
+                        raise ViewerStuck(f"{failure or diagnostics(action)}. Viewer cleanup failed: {exc}") from exc
 
     async def generate(self, n, prompt, folder):
-        self.text, self.tail, self.ref = message(n, prompt), prompt[-40:], n > 1
+        if (n % 2 == 1) != (self.number == 1):
+            raise RuntimeError(f"Wrong slot for IMG-{n:02}")
+        epoch = self.switches
+        self.text, self.ref = message(n, prompt), n > 1
         log(f"{self.name}: IMG-{n:02} generating")
-        await self.send(output(folder, 1))
+        await self.send(output(folder, 1), epoch)
+        self.assert_epoch(epoch)
         deadline = time.monotonic() + float(self.cfg["generation_timeout_sec"])
         next_log = time.monotonic() + 20
         next_foreground = time.monotonic() + 45
-        key, since = None, 0
-        stalled_since: Optional[float] = None
-        reloads = 0
-        transient = 0
+        key, since = None, 0.0
+        stalled_since = None
+        reloads = transient = retries = 0
         while time.monotonic() < deadline:
             await asyncio.sleep(1)
+            paused = time.monotonic()
+            await self.cooldown.resumed.wait()
+            deadline += time.monotonic() - paused
+            self.assert_epoch(epoch)
             try:
                 result = await self.inspect(after=True)
                 transient = 0
             except Exception as exc:
-                err_msg = str(exc)
-                if "Execution context was destroyed" in err_msg or "navigation" in err_msg:
+                if transient_navigation(exc) and transient < 3:
                     transient += 1
-                    if transient <= 3:
-                        if transient == 1:
-                            log(f"{self.name} IMG-{n:02}: transient navigation during poll; retrying")
-                        await asyncio.sleep(1.5)
-                        continue
+                    key = None
+                    continue
                 raise
             now = time.monotonic()
-            if (result.get("images", 0) == 0 and not result.get("stop", False)
-                    and result.get("matched", False) and result.get("chat")):
-                if stalled_since is None:
-                    stalled_since = now
-                elif now - stalled_since >= 30 and reloads < 2:
-                    log(f"{self.name} IMG-{n:02}: finished (stop=False) with images=0 for 30s — reloading same chat ({reloads + 1}/2)")
-                    async with self.lock:
-                        await self.page.reload(wait_until="domcontentloaded", timeout=60000)
-                    await asyncio.sleep(2)
-                    reloads += 1
-                    stalled_since = None
-                    key = None
-                    since = 0
+            stalled = (self.cid and self.bound and result.get("matched") and not result.get("images")
+                       and not result.get("stop") and not BUSY_TEXT_RE.search(result.get("notice", "")))
+            if stalled and self.user_id:
+                stalled_since = stalled_since or now
+                if now - stalled_since >= 45 and reloads < 2:
+                    async with self.transaction(epoch):
+                        check = await self.inspect(after=True)
+                        if check.get("matched") and not check.get("images") and not check.get("stop"):
+                            log(f"{self.name} IMG-{n:02}: stalled, reloading bound chat ({reloads + 1}/2)")
+                            await self.page.reload(wait_until="domcontentloaded", timeout=60000)
+                            reloads += 1
+                    stalled_since = key = None
                     continue
             else:
                 stalled_since = None
             if now >= next_foreground:
-                if result.get("images", 0) == 0 and (not result.get("stop", False) or not result.get("matched", False)):
-                    async with self.lock:
-                        await self.page.bring_to_front()
-                next_foreground = now + 45
+                if not result.get("images") and (not result.get("stop") or not result.get("matched")):
+                    async with self.transaction(epoch):
+                        await self.foreground(self.page)
+                next_foreground = time.monotonic() + 45
             if now >= next_log:
-                log(f"{self.name} IMG-{n:02} waiting: users={result.get('users', 0)} "
+                log(f"{self.name} IMG-{n:02} waiting: turn={self.count} users={result.get('users', 0)} "
                     f"replies={result.get('replies', 0)} images={result.get('images', 0)} "
                     f"stop={result.get('stop', False)} cid={result.get('chat') or '-'} "
                     f"matched={result.get('matched', False)}")
                 next_log = now + 20
             if key != result.get("key"):
-                key, since = result.get("key"), time.monotonic()
-            if key and time.monotonic() - since >= 4:
-                raw = await self.download(result, folder)
-                png, w, h = await asyncio.to_thread(decode, raw)
-                if w < result["w"] or h < result["h"]:
-                    raise ValueError("Download smaller than rendered source")
-                return png
-        raise TimeoutError("No stable result tied to the submitted turn. Inspect tab before resuming.")
+                key, since = result.get("key"), now
+            if key and self.bound and self.cid and now - since >= 4:
+                try:
+                    return await self.download(result, folder, epoch)
+                except (Limited, SameChat, ConversationTooLong, ViewerStuck, AccountSwitched):
+                    raise
+                except Exception as exc:
+                    if retries or time.monotonic() >= deadline:
+                        raise
+                    retries += 1
+                    log(f"{self.name} IMG-{n:02}: retrying Download on the same turn ({exc})")
+                    key = None
+        if not self.bound:
+            raise UncertainSend(f"{self.name}: could not confirm the submitted turn. No automatic resend.")
+        raise TimeoutError(f"{self.name}: no stable result for turn {self.count} in {self.cid}")
 
 
-async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False):
-    pending = [n for n in items if not valid(output(folder, n))]
+def transient_navigation(exc):
+    return any(s in str(exc) for s in ("Execution context was destroyed", "because of a navigation"))
+
+
+SWITCH_PROMPT = (
+    "RATE LIMIT HIT on current ChatGPT ID. To switch account now: log out & log into another ChatGPT ID "
+    "in Brave, then type 's' + ENTER to resume immediately in fresh chats. "
+    "Or press ENTER alone to wait out the cooldown."
+)
+
+
+async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False, scan=None):
+    if len(pages) != 2 or pages[0] is pages[1] or any(p.context is not context for p in pages):
+        raise RuntimeError("Two distinct Brave pages in the same profile are required")
+    seen, pending = scan if scan is not None else await asyncio.to_thread(inventory, folder, items, report=True)
     if not pending:
-        log(f"{folder.name}: all {len(items)} verified, skipped")
         return
     ui = asyncio.Lock()
     save = asyncio.Lock()
-    seen = {n: dhash_bits(output(folder, n)) for n in items if n not in pending}
-    if len(pages) != 2 or pages[0] is pages[1]:
-        raise RuntimeError("TAB-1 and TAB-2 must be distinct Brave pages")
-    slots = [Slot(p, i, cfg, ui, cooldown) for i, p in enumerate(pages, 1)]
-
+    episode_cids: Dict[str, str] = {}
+    slots = [Slot(p, i, cfg, ui, cooldown, episode_cids) for i, p in enumerate(pages, 1)]
     for slot in slots:
         slot.preloaded = preloaded
+    switch_lock = asyncio.Lock()
+    revision = 0
 
-    def reset(slot):
-        # The next send navigates to HOME under the shared UI lock.
-        slot.cid, slot.count, slot.preloaded, slot.resync = "", 0, False, False
+    async def switch_account():
+        # Caller holds the UI lock. Invalidate pending evaluations before navigating either tab.
+        for slot in slots:
+            slot.switches += 1
+            slot.reset()
+        episode_cids.clear()
+        cooldown.until = 0.0
+        log(f"Switching ChatGPT ID. Restarting both chats for {len(pending)} unsaved image(s)")
+        for slot in slots:
+            if slot.page.is_closed():
+                slot.page = await context.new_page()
+            await slot.fresh()
+        pages[:] = [s.page for s in slots]
+
+    async def offer_switch(slot, error, epoch, observed):
+        nonlocal revision
+        async with switch_lock:
+            if slot.switches != epoch:
+                return
+            if observed != revision:
+                if cooldown.remaining():
+                    cooldown.mark(str(error), slot.name)
+                return
+            cooldown.resumed.clear()
+            cooldown.mark(str(error), slot.name)
+            try:
+                # Finish any in-flight UI operation before inviting a manual login change.
+                async with ui:
+                    pass
+                try:
+                    reply = await asyncio.to_thread(input, f"\n{SWITCH_PROMPT}\n> ")
+                except EOFError:
+                    reply = ""
+                if reply.strip().lower() == "s":
+                    async with ui:
+                        await switch_account()
+                else:
+                    log("Waiting out the shared cooldown on this ChatGPT ID.")
+                revision += 1
+            finally:
+                cooldown.resumed.set()
 
     async def produce(slot, n, retry):
         dst = output(folder, n)
-        if valid(dst):
-            return
-        # Preserve shared rate-limit handling. Each catch-up gets one generation.
-        waits = 0 if retry else MAX_RATE_LIMIT_WAITS_PER_ITEM
-        for attempt in range(waits + 1):
+        waits = 0
+        while True:
+            epoch, observed = slot.switches, revision
             try:
                 data = await slot.generate(n, items[n], folder)
+                slot.assert_epoch(epoch)
                 break
+            except Paused:
+                await cooldown.resumed.wait()
+                continue
             except Limited as exc:
-                cooldown.mark(str(exc), slot.name)
+                if epoch != slot.switches:
+                    continue
                 slot.resync = True
-                if attempt == waits:
+                await offer_switch(slot, exc, epoch, observed)
+                if epoch == slot.switches:
+                    waits += 1
+                    if retry or waits > MAX_RATE_LIMIT_WAITS_PER_ITEM:
+                        raise
+            except Exception:
+                if epoch == slot.switches:
                     raise
+                log(f"{slot.name}: IMG-{n:02} restarting after the ChatGPT ID switch")
         async with save:
-            dh = dhash_bits(data)
+            dh = await asyncio.to_thread(dhash_bits, data)
             if dh is None:
                 raise ValueError("Cannot hash downloaded image")
             for prev, other in seen.items():
-                if other is None or hamming(dh, other) <= DHASH_DUP_MAX_BITS:
-                    raise ValueError(f"Possible duplicate IMG-{n:02} vs IMG-{prev:02}. Review before resuming.")
-            if valid(dst):
-                raise RuntimeError(f"Destination changed during generation: {dst}")
-            atomic(dst, data)
-            if not valid(dst) or dst.read_bytes() != data:
-                raise OSError(f"Saved PNG verification failed: {dst}")
+                if hamming(dh, other) <= DHASH_DUP_MAX_BITS:
+                    raise ValueError(f"Possible duplicate IMG-{n:02} vs IMG-{prev:02}. Rejected.")
+            try:
+                await asyncio.to_thread(atomic, dst, data, expected=pending[n])
+                if not await asyncio.to_thread(valid, dst):
+                    raise OSError(f"Saved PNG validation failed: {dst}")
+            except Exception as exc:
+                raise SaveFailed(f"Cannot safely save {dst}: {exc}") from exc
             seen[n] = dh
+            del pending[n]
             log(f"{slot.name}: SAVED {dst.name}")
 
     async def worker(slot, numbers, retry):
         for n in numbers:
             try:
                 await produce(slot, n, retry)
+            except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, SaveFailed):
+                # A third chat or an unconfirmed resend would violate the episode contract.
+                raise
             except Exception as exc:
-                if isinstance(exc, ConversationTooLong):
-                    reset(slot)
-                else:
-                    # Recoverable errors stay in this episode's established chat.
-                    # send() re-syncs slot.count from the actual DOM user turns.
-                    slot.resync = True
-                reason = " ".join(str(exc).split())
-                if "expected cid=" not in reason:
-                    reason = snippet(reason)
+                slot.resync = True
+                reason = " ".join(str(exc).split()) or "Timed out waiting for the composer, upload or result"
                 log(f"{slot.name}: IMG-{n:02} failed ({type(exc).__name__}) {reason}")
 
     async def complete(numbers):
-        missing = numbers
         for retry in range(3):
+            missing = [n for n in numbers if n in pending]
             if not missing:
                 return
             if retry:
                 log(f"Catch-up {retry}/2: " + ", ".join(f"IMG-{n:02}" for n in missing))
-            await asyncio.gather(
-                worker(slots[0], [n for n in missing if n % 2], retry),
-                worker(slots[1], [n for n in missing if not n % 2], retry))
-            pages[:] = [slot.page for slot in slots]
-            missing = [n for n in numbers if not valid(output(folder, n))]
+            workers = [asyncio.create_task(worker(slots[i], [n for n in missing if n % 2 == 1-i], retry))
+                       for i in range(2)]
+            try:
+                await asyncio.gather(*workers)
+            finally:
+                for task in workers:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                pages[:] = [slot.page for slot in slots]
+        missing = [n for n in numbers if n in pending]
         if missing:
             labels = ", ".join(f"IMG-{n:02}" for n in missing)
             raise RuntimeError(f"{folder.name}: still missing after 2 catch-up retries: {labels}")
 
-    if 1 in pending:
-        await complete([1])
+    await complete([1])
     if not valid(output(folder, 1)):
         raise ValueError("Cannot continue without IMG-01")
     log(f"Master verified: {output(folder, 1).name}. TAB-1 odd / TAB-2 even.")
     await complete([n for n in items if n > 1])
-    incomplete = [n for n in items if not valid(output(folder, n))]
-    if incomplete:
-        raise ValueError(f"Incomplete episode {folder.name}: {incomplete}")
+    _, missing = await asyncio.to_thread(inventory, folder, items)
+    if missing:
+        raise ValueError(f"Incomplete or duplicate episode outputs in {folder}: {list(missing)}")
 
 
-async def connect(p, cfg):
-    port = int(cfg["remote_debugging_port"])
+class SaveFailed(RuntimeError):
+    """Do not spend further generations when the file cannot be safely committed."""
+
+
+PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+PROFILE_PORT_SPAN = 10
+
+
+def windows_profiles():
+    """Fixed ports may lack DevToolsActivePort and Brave can deny getBrowserCommandLine."""
+    if os.name != "nt":
+        return {}
+    command = """Get-CimInstance Win32_Process -Filter "Name='brave.exe'" |
+        Where-Object { $_.CommandLine -match '--remote-debugging-port=' -and $_.CommandLine -notmatch '--type=' } |
+        Select-Object -ExpandProperty CommandLine"""
+    try:
+        proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                               "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + command],
+                              capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        profiles = {}
+        for line in proc.stdout.decode("utf-8-sig").splitlines():
+            port = re.search(r"--remote-debugging-port=(\d+)", line)
+            arg = re.search(r'"--user-data-dir=([^"]+)"|--user-data-dir=(?:"([^"]+)"|(\S+))', line)
+            if port and arg:
+                profiles.setdefault(int(port[1]), set()).add(Path(next(x for x in arg.groups() if x)).resolve())
+        return profiles
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return {}
+
+
+def profile_cdp_port(profile):
+    for name in ("DevToolsActivePort", ".wg-cdp-port"):
+        try:
+            port_text, browser_id = (profile / name).read_text(encoding="utf-8").split()[:2]
+            port = int(port_text)
+            if endpoint_id(port) == browser_id:
+                return port
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def choose_port(cfg, default_profile, named):
     profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
-    if not await asyncio.to_thread(cdp_endpoint_alive, port):
+    first = int(cfg["remote_debugging_port"])
+    if not 1 <= first <= 65535 or (named and first + PROFILE_PORT_SPAN - 1 > 65535):
+        raise ValueError("Invalid CDP port range")
+    ports = range(first + 1, first + PROFILE_PORT_SPAN) if named and profile != default_profile else [first]
+    running = profile_cdp_port(profile)
+    if running and running in ports:
+        return running, True
+    active = windows_profiles()
+    free = None
+    for port in ports:
+        if active.get(port) == {profile} and endpoint_id(port):
+            return port, True
+        if free is None and port not in active and port_available(port):
+            free = port
+    if free is None:
+        raise RuntimeError(f"No isolated CDP port available for {profile}. Check running Brave profiles.")
+    return free, False
+
+
+async def connect(p, cfg, default_profile, named):
+    port, running = await asyncio.to_thread(choose_port, cfg, default_profile, named)
+    profile = Path(cfg["brave_chatgpt_profile_dir"]).resolve()
+    log(f"  CDP port   : {port} ({profile.name})")
+    if not running:
         exe = resolve_brave_executable(cfg["brave_executable_path"])
         if not exe:
-            raise RuntimeError("Brave executable missing and no running CDP endpoint")
+            raise RuntimeError("Brave executable missing and no matching CDP endpoint")
         profile.mkdir(parents=True, exist_ok=True)
         launch_brave_detached(exe, port, profile, "about:blank")
         for _ in range(60):
-            if await asyncio.to_thread(cdp_endpoint_alive, port):
+            if await asyncio.to_thread(endpoint_id, port):
                 break
             await asyncio.sleep(0.5)
+        else:
+            raise RuntimeError(f"Brave did not open CDP port {port} for {profile}")
+    browser_id = await asyncio.to_thread(endpoint_id, port)
+    if not browser_id:
+        raise RuntimeError(f"CDP endpoint {port} disappeared")
     browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=30000)
     if not browser.contexts:
         raise RuntimeError("Missing default Brave profile context")
     session = await browser.new_browser_cdp_session()
     try:
-        args = (await session.send("Browser.getBrowserCommandLine"))["arguments"]
-    except Exception:
-        log(f"WARNING: CDP cannot confirm profile. Check {profile} before ENTER.")
-    else:
-        dirs = [Path(x.split("=", 1)[1].strip('"')).resolve() for x in args if x.startswith("--user-data-dir=")]
-        if dirs and profile not in dirs:
-            raise RuntimeError(f"CDP profile mismatch, expected {profile}")
+        try:
+            args = (await session.send("Browser.getBrowserCommandLine"))["arguments"]
+        except Exception:
+            args = []
+        dirs = {Path(x.split("=", 1)[1].strip('"')).resolve() for x in args if x.startswith("--user-data-dir=")}
         if not dirs:
-            log(f"WARNING: verify profile {profile} before ENTER.")
+            dirs = (await asyncio.to_thread(windows_profiles)).get(port, set())
+        if dirs and dirs != {profile}:
+            raise RuntimeError(f"CDP profile mismatch, expected {profile}")
+        if not dirs and not running:
+            log(f"CDP cannot read Brave's command line. Verify {profile} at the login prompt.")
+        if await asyncio.to_thread(endpoint_id, port) != browser_id:
+            raise RuntimeError("Brave changed while connecting")
+        if dirs:
+            atomic(profile / ".wg-cdp-port", f"{port}\n{browser_id}\n".encode())
     finally:
         await session.detach()
     return browser.contexts[0]
 
 
-async def live(base, plans):
-    cfg = load_config()
-    summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})"
-                        for path, items in plans)
-    log("=" * 80)
+async def live(base, plans, profile=None):
+    cfg = load_config(base / "config.json")
+    default_profile = (base / cfg["brave_chatgpt_profile_dir"]).resolve()
+    selected = base / "brave_profiles" / profile if profile else default_profile
+    if profile and (selected.is_symlink() or selected.is_junction()):
+        raise ValueError("Named Brave profile must be a distinct directory")
+    cfg["brave_chatgpt_profile_dir"] = str(selected.resolve())
+    for field in ("composer_wait_sec", "generation_timeout_sec"):
+        if not 0 < float(cfg[field]) < float("inf"):
+            raise ValueError(f"Invalid {field}")
+    summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})" for path, items in plans)
     log(f"AGENT 2 {VERSION} — CHATGPT DUAL-TAB IMAGE GENERATOR")
-    log(f"  Episodes   : {summary}")
-    log(f"  Profile    : {Path(cfg['brave_chatgpt_profile_dir']).resolve()}")
-    log("  Mode       : Dual-Tab Separate Chats + Auto IMG_01 Reference Upload")
-    log("=" * 80)
+    log(f"Episodes: {summary}")
+    log(f"Profile: {selected.resolve()}")
     pages = []
     cooldown = Cooldown()
-    from contextlib import AsyncExitStack
     async with AsyncExitStack() as stack:
         context = None
         for path, items in plans:
             folder = prepare(base, path, items)
-            if all(valid(output(folder, n)) for n in items):
+            scan = await asyncio.to_thread(inventory, folder, items, report=True)
+            if not scan[1]:
                 log(f"{folder.name}: all {len(items)} verified, skipped")
                 continue
             if context is None:
                 from playwright.async_api import async_playwright
                 p = await stack.enter_async_context(async_playwright())
-                context = await connect(p, cfg)
+                context = await connect(p, cfg, default_profile, bool(profile))
                 first = await context.new_page()
                 await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
-                try:
-                    await Slot(first, 1, cfg, asyncio.Lock(), cooldown).clean_start()
-                except Exception as exc:
-                    # Login redirects can replace the document before ENTER.
-                    # Recheck both pages after login, before any upload or send.
-                    log(f"TAB-1: composer check deferred until login ({' '.join(str(exc).split())})")
-                input("TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
-                second = await context.new_page()
-                await second.goto(HOME, wait_until="domcontentloaded", timeout=60000)
-                pages = [first, second]
-            else:
-                # Keep the two dedicated tabs, opening fresh chats for each new episode.
-                for i, page in enumerate(pages):
-                    if page.is_closed():
-                        pages[i] = await context.new_page()
-                await asyncio.gather(*(page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
-                                       for page in pages))
+                await asyncio.to_thread(input, "TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
+                pages = [first, await context.new_page()]
             for i, page in enumerate(pages):
                 if page.is_closed():
                     pages[i] = await context.new_page()
-                    await pages[i].goto(HOME, wait_until="domcontentloaded", timeout=60000)
-            for number, page in enumerate(pages, 1):
-                try:
-                    await Slot(page, number, cfg, asyncio.Lock(), cooldown).clean_start()
-                except Limited as exc:
-                    cooldown.mark(str(exc), f"TAB-{number}")
+            await asyncio.gather(*(page.goto(HOME, wait_until="domcontentloaded", timeout=60000) for page in pages))
             await pages[0].bring_to_front()
             log("TAB-1 and TAB-2 opened in the same Brave context.")
-            await episode(context, cfg, folder, items, cooldown, pages, preloaded=True)
+            await episode(context, cfg, folder, items, cooldown, pages, preloaded=True, scan=scan)
             log(f"Complete: {folder.name} ({len(items)} verified)")
 
 
@@ -1715,8 +2233,12 @@ def main():
     parser = argparse.ArgumentParser(description="WO GALI Agent 2 " + VERSION, allow_abbrev=False)
     parser.add_argument("selector", help="43 | 41-45 | 41,43,45")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--profile", metavar="NAME",
+                        help="use ./brave_profiles/NAME on its own CDP port (default: config.json profile)")
     opt = parser.parse_args()
-    base = Path.cwd()
+    if opt.profile is not None and (not PROFILE_NAME_RE.fullmatch(opt.profile) or opt.profile.endswith(".") or os.path.isreserved(opt.profile)):
+        parser.error("--profile NAME: letters, digits, '_', '.', '-' only (no paths)")
+    base = Path(__file__).resolve().parent
     plans = []
     for path in discover(base, opt.selector):
         if opt.dry_run:
@@ -1736,7 +2258,7 @@ def main():
         return
     prevent_windows_sleep(True)
     try:
-        asyncio.run(live(base, plans))
+        asyncio.run(live(base, plans, opt.profile))
     finally:
         prevent_windows_sleep(False)
 
