@@ -1,9 +1,15 @@
-"""WO GALI Agent 2 V11.18 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.19 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
-V11.18: per-image multi-reference plans that combine the current episode's validated images with the
-permanent library in "The Nun/MASTER PROUMPT AND EXTREME_DARK_HORROR", verified multi-file upload,
-dependency-aware dual-tab scheduling and reference dry-run diagnostics.
+V11.19: permanent dual-folder reference routing. Folder 1 is the read-only library in
+"The Nun/MASTER PROUMPT AND EXTREME_DARK_HORROR"; Folder 2 is the current episode's image folder
+(EP_NN_Slug_IMAGES, or EP_NN_Slug/images for new episodes). Every image is routed by Rules 1-5
+(IMG-01 zero uploads, non-ghost frames, first ghost frame, later ghost frames, thumbnail), uploaded as
+one verified ordered set, generated in strict numeric order and saved before the next image starts.
+Anchors: the approved WO GALI ghost's Folder 2 anchors come only from frames generated with G01/G02/G03 or an
+earlier episode anchor (never from IMG-01 or a REF: NONE frame). IMG-G1 is the image Rule 4 uploads: the
+first anchor frame, replaced by the face anchor once a frame that explicitly shows her face has run Rule 3.
+An episode-specific ghost seen in IMG-01 gets IMG-01 as a provisional anchor, reported in the manifest.
 """
 from __future__ import annotations
 
@@ -30,7 +36,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 
-VERSION = "V11.18"
+VERSION = "V11.19"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -442,7 +448,7 @@ def parse(path, *, dry_run=False, details=None):
     return items
 
 
-# ── V11.18 permanent reference library ────────────────────────────────
+# ── Folder 1: permanent reference library ───────────────────────────────
 REFERENCE_ASSETS = {
     "ghost_silent": "WO_GALI_GHOST_01_SILENT_WATCHER.png",
     "ghost_furious": "WO_GALI_GHOST_02_FURIOUS_ATTACK.png",
@@ -462,15 +468,18 @@ ASSET_ROLE = {
     "poster_download_1": "THUMBNAIL COMPOSITION (DOWNLOAD (1) POSTER)",
 }
 ASSET_USE = {
-    "ghost_silent": "the approved WO GALI ghost's exact facial identity (face, eyes, forehead details, veins, "
-                    "cheek marks, mouth, hair and supernatural features) in its silent, resting watching state",
-    "ghost_furious": "the approved WO GALI ghost's exact facial identity in its approved furious attack expression",
-    "ghost_full_body": "the approved WO GALI ghost's full-body proportions, garment, hair length, posture and silhouette",
+    # Ghost files: the planner words these per scene (_g01_use, _g02_use, G03_USE); never garment or hairstyle.
+    "ghost_silent": "the approved WO GALI ghost's canonical facial identity: face, eyes, skin, forehead veins and "
+                    "facial anatomy",
+    "ghost_furious": "the approved WO GALI ghost's furious-state facial anatomy and teeth",
+    "ghost_full_body": "the approved ghost body proportions, silhouette, hair length and posture, never its black garment",
     "poster_98": "thumbnail composition, framing, scale contrast and lighting only",
     "poster_95": "thumbnail composition, framing, scale contrast and lighting only",
     "poster_download_1": "thumbnail composition, framing, scale contrast and lighting only",
 }
 REFERENCE_MIN_SIDE = 64
+# A registered asset may exist as its exact name or as one PNG/JPG/JPEG variant of the same stem.
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_TRAILER = b"\0\0\0\0IEND\xae\x42\x60\x82"
 
@@ -520,16 +529,18 @@ def image_header(data):
 
 
 class AssetStatus:
-    """Availability of one registered permanent reference image."""
+    """Availability of one registered permanent reference image. name is the file actually used."""
 
-    def __init__(self, key, name, path, ok, reason="", fmt="", width=0, height=0, size=0, stamp=None):
+    def __init__(self, key, name, path, ok, reason="", fmt="", width=0, height=0, size=0, stamp=None, note=""):
         self.key, self.name, self.path, self.ok, self.reason = key, name, path, ok, reason
         self.fmt, self.width, self.height, self.size, self.stamp = fmt, width, height, size, stamp
+        self.registered, self.note = REFERENCE_ASSETS[key], note
 
     def describe(self):
         if not self.ok:
             return self.reason
-        return f"READY ({self.fmt} {self.width}x{self.height}, {self.size / 1024:.0f} KiB)"
+        text = f"READY ({self.fmt} {self.width}x{self.height}, {self.size / 1024:.0f} KiB)"
+        return text + (f"; {self.note}" if self.note else "")
 
 
 class ReferenceLibrary:
@@ -557,8 +568,16 @@ class ReferenceLibrary:
             where = f"Missing {parent}. Similar directories in {self.base}: " + (" | ".join(nearby) if nearby else "(none)")
         return f"Permanent reference directory not found: {root}. {where}"
 
+    @staticmethod
+    def variants(entries, name):
+        """Entries with exactly the registered stem and a PNG, JPG or JPEG extension (extension case ignored)."""
+        stem = name.rsplit(".", 1)[0]
+        return sorted(e for e in entries if "." in e and e.rsplit(".", 1)[0] == stem and
+                      "." + e.rsplit(".", 1)[1].lower() in IMAGE_EXTENSIONS)
+
     def check(self, key, *, deep=False):
-        name = REFERENCE_ASSETS[key]
+        registered = REFERENCE_ASSETS[key]
+        name, note = registered, ""
         path = self.root / name
         problem = self.directory_problem()
         if problem:
@@ -567,9 +586,21 @@ class ReferenceLibrary:
             entries = os.listdir(self.root)
         except OSError as exc:
             return AssetStatus(key, name, path, False, f"UNREADABLE DIRECTORY ({short_err(exc)})")
-        if name not in entries:
-            folded = [e for e in entries if e.casefold() == name.casefold()]
-            stem = re.sub(r"[^a-z0-9]+", "", name.casefold().rsplit(".", 1)[0])
+        found = self.variants(entries, registered)
+        others = [e for e in found if e != registered]
+        if registered in entries:
+            # The exact registered name always wins; a second variant is reported, never used.
+            if others:
+                note = "AMBIGUITY WARNING: also found " + " | ".join(others) + " (not used; exact registered name wins)"
+        elif len(others) == 1:
+            name, note = others[0], f"resolved variant {others[0]} (registered {registered} is not present)"
+            path = self.root / name
+        elif others:
+            return AssetStatus(key, name, path, False, "AMBIGUOUS: " + " | ".join(others) +
+                               f" all match {registered.rsplit('.', 1)[0]}; keep exactly one of them or restore {registered}")
+        else:
+            folded = [e for e in entries if e.casefold() == registered.casefold()]
+            stem = re.sub(r"[^a-z0-9]+", "", registered.casefold().rsplit(".", 1)[0])
             similar = [e for e in entries if e not in folded and stem and
                        re.sub(r"[^a-z0-9]+", "", e.casefold().rsplit(".", 1)[0]) == stem]
             hint = (f" Found different capitalization: {folded[0]!r}." if folded else
@@ -586,7 +617,7 @@ class ReferenceLibrary:
         if isinstance(head, str):
             return AssetStatus(key, name, path, False, f"INVALID IMAGE: {head}")
         fmt, width, height = head
-        expected = "PNG" if name.lower().endswith(".png") else "JPEG"
+        expected = "PNG" if name.lower().endswith(".png") else "JPEG"     # .jpg and .jpeg hold JPEG data
         if fmt != expected:
             return AssetStatus(key, name, path, False, f"INVALID IMAGE: {fmt} data in a .{name.rsplit('.', 1)[1]} file")
         if min(width, height) < REFERENCE_MIN_SIDE:
@@ -606,7 +637,7 @@ class ReferenceLibrary:
                 return AssetStatus(key, name, path, False, f"INVALID IMAGE: {short_err(exc)}")
             if fingerprint(path) != stamp:
                 return AssetStatus(key, name, path, False, "CHANGED WHILE BEING VERIFIED")
-        return AssetStatus(key, name, path, True, "", fmt, width, height, len(data), stamp)
+        return AssetStatus(key, name, path, True, "", fmt, width, height, len(data), stamp, note)
 
     def verify(self, keys):
         """Deep-check the assets a run needs. Returns problems; caches verified assets and dHashes."""
@@ -625,17 +656,12 @@ class ReferenceLibrary:
         for key, status in self.verified.items():
             digest = hashlib.sha256(status.path.read_bytes()).hexdigest()
             if digest in hashes:
-                problems.append(f"{status.name} is byte-identical to {REFERENCE_ASSETS[hashes[digest]]}")
+                problems.append(f"{status.name} is byte-identical to {self.verified[hashes[digest]].name}")
             hashes[digest] = key
         return problems
 
 
-# ── V11.18 deterministic reference planner ────────────────────────────
-STORY_ROLE_ORDER = ("MAIN CHARACTER", "SUPPORTING CHARACTER", "CHARACTER", "EPISODE GHOST", "SILENT GHOST FACE",
-                    "FURIOUS GHOST FACE", "GHOST FULL BODY", "ENVIRONMENT", "CONTINUITY", "EXPLICIT")
-THUMB_ROLE_ORDER = ("THUMBNAIL COMPOSITION", "SILENT GHOST FACE", "FURIOUS GHOST FACE", "MAIN CHARACTER",
-                    "SUPPORTING CHARACTER", "CHARACTER", "EPISODE GHOST", "ENVIRONMENT", "GHOST FULL BODY",
-                    "CONTINUITY", "EXPLICIT")
+# ── deterministic dual-folder reference planner ───────────────────────
 TOKEN_ALIASES = {
     "ghost_silent": ("GHOST_SILENT", "SILENT_GHOST", "GHOST_01", "GHOST_1", "WO_GALI_GHOST_01", "SILENT_WATCHER",
                      "GHOST_01_SILENT_WATCHER", "GHOST_REFERENCE_01", "WO_GALI_GHOST_01_SILENT_WATCHER"),
@@ -777,6 +803,7 @@ class PlanRef:
 
     def __init__(self, image=None, asset="", explicit=False):
         self.image, self.asset, self.explicit = image, asset, explicit
+        self.labelled = False                 # the owner wrote a role for this reference
         self.roles: List[str] = []
         self.uses: List[str] = []
         self.pairs: List[Tuple[str, str]] = []
@@ -802,14 +829,10 @@ class PlanRef:
             self.evidence.append(evidence)
         return self
 
-    def order(self, rank):
-        """Most important role first, so the instruction for this attachment reads in priority order."""
-        pairs = sorted(self.pairs, key=lambda pair: rank(pair[0]))
-        self.roles = [r for r, _ in pairs]
-        self.uses = list(dict.fromkeys(u for _, u in pairs if u))
-
 
 class RefPlan:
+    """Ordered dual-folder references for one image plus its routing facts (rule, category, design, text mode)."""
+
     def __init__(self, n, thumbnail):
         self.n, self.thumbnail = n, thumbnail
         self.refs: List[PlanRef] = []
@@ -817,8 +840,16 @@ class RefPlan:
         self.blocked: List[str] = []
         self.notes: List[str] = []
         self.numbered = False
-        self.label_targets = None
-        self.cycle: List[int] = []
+        self.label_count = 0
+        self.exact = False
+        self.exclusions: List[Tuple[str, object]] = []
+        self.rule, self.category = "RULE 2", "NORMAL"
+        self.text_mode = "N/A"
+        self.design: Optional[str] = None     # letter of the poster actually uploaded (thumbnails only)
+        self.poster: Optional[str] = None     # registry key of that poster
+        self.design_reason = ""
+        self.has_visible_ghost = self.furious = self.is_first_ghost = False
+        self.sighting = None
 
     @property
     def deps(self):
@@ -904,6 +935,20 @@ def _cue(rx, text):
     return any(not CUE_NEGATION_RE.search(text[max(0, m.start() - 25):m.start()]) for m in rx.finditer(text))
 
 
+GHOST_MODIFIERS = {"ghost", "ghostly", "phantom", "spectral", "undead"}
+
+
+def _ghost_handle(handle):
+    """'the chudail', 'the ghost bride', 'the phantom rider': the handle itself names a ghost. 'the witch doctor'
+    and 'the ghost hunter' name people."""
+    words = handle.split()
+    if words and words[0].lower() == "the":
+        words = words[1:]
+    if not words or NOT_A_GHOST_RE.search(" ".join(words)):
+        return False
+    return bool(GENERIC_GHOST_RE.fullmatch(words[-1]) or any(w.lower() in GHOST_MODIFIERS for w in words[:-1]))
+
+
 def _phrase_re(phrase):
     words = [re.escape(w) for w in phrase.split()]
     return re.compile(r"(?<![\w'’-])" + r"\s+".join(words) + r"(?![\w'’-])", re.I)
@@ -917,6 +962,7 @@ class Character:
         self.ghost = False
         self.main = False
         self.seen = False
+        self.descs: List[str] = []          # appositive descriptions, used to tell who an episode ghost is
         self.override: Optional[Tuple[int, str]] = None
 
     @property
@@ -951,8 +997,12 @@ class EpisodeText:
         self.design_lines = [(m["d"], m["target"].strip()) for m in DESIGN_LINE_RE.finditer(outside)]
         aliases = [a.strip(" .\"'“”") for m in GHOST_ALIAS_LINE_RE.finditer(outside) for a in m["aliases"].split(",")]
         aliases += [str(a) for a in cfg.get("wo_gali_ghost_aliases", [])]
-        self.ghost_res = [DEFAULT_GHOST_RE] + [_phrase_re(a) for a in aliases if a.strip()]
-        self.design_map = {str(k).strip().upper(): str(v) for k, v in cfg.get("thumbnail_design_map", {}).items()}
+        self.alias_res = [DEFAULT_GHOST_RE] + [_phrase_re(a) for a in aliases if a.strip()]
+        self.ghosts: List[GhostEntity] = []
+        self.approved_ghost: Optional[GhostEntity] = None
+        self.wo_gali_disabled = False
+        self.design_map = dict(DESIGN_POSTERS)
+        self.design_map.update({str(k).strip().upper(): str(v) for k, v in cfg.get("thumbnail_design_map", {}).items()})
         for letter, target in self.design_lines:
             self.design_map[letter.upper()] = target
         self.sentences = {n: _sentences(items[n]) for n in items}
@@ -991,15 +1041,25 @@ class EpisodeText:
                             continue
                     else:
                         key, kind = handle, "name"
-                        if pre.strip().lower() in ("of", "the", "a", "an") or any(w in NAME_STOP for w in key.split()):
+                        # "the daughter of Anwar, a bride of 24" describes the daughter; "a close-up of Riya, a
+                        # 24-year-old woman" describes Riya.
+                        relative = pre.strip().lower() == "of" and re.search(
+                            r"\b(?:daughter|son|wife|husband|mother|father|sister|brother|friend|grandson|"
+                            r"granddaughter|widow|bride|groom|servant|driver)\s+$", sentence[:m.start("pre")])
+                        if relative or pre.strip().lower() in ("the", "a", "an") or \
+                                any(w in NAME_STOP for w in key.split()):
                             continue
                     char = chars.setdefault(key, Character(key, kind))
                     before = sentence[:m.start("handle")]
                     chunk = before.rsplit(",", 1)[-1]
                     strong = not (DISTANCE_LEAD_RE.search(sentence) or DISTANCE_RE.search(chunk) or PART_OF_RE.search(before))
-                    if not char.intros and not char.seen and GHOST_CUE_RE.search(head):
-                        char.ghost = True       # only the first description decides
+                    # Only the first description decides; a ghost word in the handle itself ("the chudail, a pale
+                    # woman ...") counts like one in the description ("the red bride, a female ghost ...").
+                    if not char.intros and not char.seen and (GHOST_CUE_RE.search(head) or _ghost_handle(handle)):
+                        char.ghost = True
                     char.seen = True
+                    if len(char.descs) < 6:
+                        char.descs.append(" ".join(desc.split()[:16]))
                     if n not in self.thumbs and n not in [i[0] for i in char.intros]:
                         char.intros.append((n, strong, " ".join(desc.split()[:9])))
         lasts = collections.Counter(c.key.split()[-1] for c in chars.values() if c.kind == "role")
@@ -1026,6 +1086,9 @@ class EpisodeText:
                 char.ghost = True
         recurring = {k: c for k, c in chars.items()
                      if c.override or sum(1 for n in self.items if c.pattern.search(self.items[n])) >= 2}
+        for c in recurring.values():
+            if any(rx.search(c.label) for rx in self.alias_res[1:]):
+                c.ghost = True      # a WO GALI GHOST ALIAS line names this figure: the ghost, not a human character
         def heads(label_re):
             # Only a handle that opens the segment ("Ghost: the stranger, ...") names its subject.
             for n in sorted(self.thumbs):
@@ -1037,21 +1100,23 @@ class EpisodeText:
         for char in heads(r"main character"):
             if not char.ghost:
                 char.main = True
+        # A thumbnail "Ghost:" segment that opens with a handle names the episode ghost; decided before the
+        # most-mentioned fallback so a frequently shown ghost never becomes the protagonist.
+        for char in heads(r"ghost"):
+            if not char.main:
+                char.ghost = True
         if not any(c.main for c in recurring.values()):
             humans = [c for c in recurring.values() if not c.ghost]
             if humans:
                 max(humans, key=lambda c: (sum(1 for n in self.items if c.pattern.search(self.items[n])),
                                            -min([i[0] for i in c.intros] or [999]))).main = True
-        for char in heads(r"ghost"):
-            if not char.main:
-                char.ghost = True
         return recurring
 
     def labeled(self, n):
         """(label, text) segments such as 'Main character: ...' and 'Ghost: ...'."""
         prompt = self.items[n]
         marks = [(m.start(), m.end(), m[1]) for m in re.finditer(
-            r"(?:^|(?<=[.;]\s))([A-Z][A-Za-z0-9 .'’\-]{1,40}):\s", prompt)]
+            r"(?:^|(?<=[.;]\s))([A-Z][A-Za-z0-9 '’\-]{1,40}):\s", prompt)]
         return [(label.strip(), prompt[end:marks[i + 1][0] if i + 1 < len(marks) else len(prompt)])
                 for i, (start, end, label) in enumerate(marks)]
 
@@ -1155,23 +1220,21 @@ class EpisodeText:
         a, b, s = self.sentences[m][tok[1]]
         return not DISTANCE_RE.search(prompt[a:tok[2]])
 
-    def ghost_mentions(self, n):
-        prompt, found = self.items[n], []
-        for rx in self.ghost_res:
-            for m in rx.finditer(prompt):
-                if not _negated(prompt, m.start(), m.end()):
-                    found.append((m.start(), m[0]))
-        return sorted(found)
 
 
 CHARACTER_USE = {
-    "MAIN CHARACTER": "the exact established facial identity, hairstyle, clothing, accessories, body proportions and "
-                      "footwear of the main character ({who})",
-    "SUPPORTING CHARACTER": "the established facial identity, hairstyle and costume of the supporting character ({who})",
-    "CHARACTER": "the established facial identity and costume of {who}",
+    "MAIN CHARACTER": "the established protagonist's exact face, hairstyle, clothing, accessories, body proportions "
+                      "and footwear ({who})",
+    "SUPPORTING CHARACTER": "the established supporting character's exact identity and costume ({who})",
+    "CHARACTER": "the established identity and costume of {who}",
     "EPISODE GHOST": "the established face, body and costume of this episode's ghost ({who})",
 }
 ENVIRONMENT_USE = "the established environment and spatial continuity: architecture, doors, windows, furniture and vehicles"
+STYLE_USE = ("the episode's flat 2D dark horror webtoon art style, line work and color treatment; do not copy its "
+             "characters, objects or composition")
+POSTER_USE = "thumbnail composition, framing, lighting, scale contrast and visual hierarchy"
+DESIGN_POSTERS = {"A": "poster_98", "B": "poster_95", "C": "poster_download_1"}
+POSTER_DESIGN = {v: k for k, v in DESIGN_POSTERS.items()}
 POSTER_PHRASES = (
     ("poster_98", re.compile(r"\b9\.8\b(?:[^.\n]{0,40}\b(?:poster|rating|rated|reference|composition|thumbnail|design)\b)|"
                              r"\b(?:poster|rating|rated|reference|composition|thumbnail|design)\b[^.\n]{0,40}\b9\.8\b", re.I)),
@@ -1180,43 +1243,128 @@ POSTER_PHRASES = (
     ("poster_download_1", re.compile(r"\bdownload\s*\(1\)|\bthird\s+(?:approved\s+)?(?:poster|thumbnail reference|"
                                      r"composition reference|reference poster)\b", re.I)),
 )
+NO_POSTER_RE = re.compile(r"\b(?:no|without(?: any)?)\s+(?:poster|composition)\s+reference\b|\bPOSTER\s*[:=]\s*NONE\b", re.I)
+TEXT_REQUEST_RE = re.compile(
+    r"\b(?:reading exactly|reads exactly|reading|reads|lettering|lettered|letters|typography|headline|title|titles|"
+    r"tagline|subtitle|captions?|banner|devanagari|text baked|words?\s+(?:read|reading)|warning text|written|"
+    r"wordmark|logo text)\b|\b(?:text|title|caption|words)\s*[:=]|[\"“][^\"”\n]{0,8}(?-i:[A-Z0-9])[^\"”\n]{1,60}[\"”]", re.I)
+TEXT_FREE_RE = re.compile(
+    r"\b(?:text-free|text free|no text at all|without any text|no lettering|no typography|no words)\b|"
+    r"(?:^|[.;]\s*)no text\b", re.I)
+DIRECT_CONTINUATION_RE = re.compile(
+    r"\b(?:continu(?:es|ing|ation) (?:from|of) the previous (?:shot|scene|image|frame)|a moment later|moments later|"
+    r"seconds later|the next (?:instant|second|moment)|immediately after(?:wards)?|in the same (?:instant|moment))\b", re.I)
+SAME_FRAMING_RE = re.compile(r"\bsame (?:framing|composition|camera|angle|shot)\b|\bmirror(?:s|ing) the opening\b", re.I)
+NEG_USE_RE = re.compile(r"\b(?:do not|don't|never|must not|mustn't|should not|shouldn't|without|avoid|exclude|"
+                        r"excluding|no|not)\s+(?:use|upload|attach|include|reference|reuse|re-use|copy|using|"
+                        r"uploading|attaching|reusing)?\s*(?:the\s+)?$", re.I)
+# "IMG-02 must not be used", "... is not to be used", "... cannot be used", "IMG-02, which shows X, must not be used".
+NEG_AFTER_USE_RE = re.compile(
+    r"^[\s\"'”’`*)]{0,4}(?:\([^)\n]{0,40}\)\s*)?(?:,\s*(?:which|that|showing|where)\b[^.;]{0,80}?,\s*)?"
+    r"(?:(?:is|are|must|should|may|will|can|shall|could|would)\s+)?(?:not|never|no longer|cannot|can't|mustn't|"
+    r"shouldn't|won't|isn't|aren't|may not)\s+(?:to\s+)?(?:be\s+)?(?:used|uploaded|attached|referenced|included|"
+    r"reused|shown to|given to)\b|"
+    r"^[\s\"'”’`*)]{0,4}(?:is|are)\s+(?:excluded|forbidden|not allowed|off[- ]limits)\b", re.I)
+DIRECTIVE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?\s*(?P<kw>UPLOAD[_ ]REFS?|EXACT[_ ]REFS?|REFS?|REFERENCES?|"
+    r"REFERENCE\s+(?:PLAN|IMAGES|SET)|EXCLUDE(?:[_ ]REFS?)?|NO[_ ]REFS?|DO\s+NOT\s+USE|DON'?T\s+USE)"
+    r"(?P<only>\s+ONLY)?\s*(?:\((?P<paren>[A-Za-z ]+)\))?\s*(?:\*\*)?\s*[:=]\s*(?:\*\*)?(?P<body>.*?)\s*(?:\*\*)?\s*:?\s*$",
+    re.I)
+REGISTRY_ALIAS_RE = re.compile(r"IMG[\s_-]*(?P<a>P|S|G)\s*0*(?P<k>[0-9])", re.I)
+GROUP_ORDER = {
+    "RULE 2": ("protagonist", "supporting", "character", "environment", "continuity", "style"),
+    "RULE 3": ("g01", "g02", "g03", "ghost_wardrobe", "ghost_partial", "protagonist", "supporting", "character",
+               "other_ghost", "environment", "continuity"),
+    "RULE 4": ("ghost_identity", "ghost_wardrobe", "protagonist", "supporting", "character", "other_ghost",
+               "environment", "continuity", "g02", "g03"),
+    "RULE 3-E": ("other_ghost", "protagonist", "supporting", "character", "environment", "continuity"),
+    "RULE 4-E": ("other_ghost", "protagonist", "supporting", "character", "environment", "continuity"),
+    "RULE 5": ("poster", "g01", "g02", "g03", "ghost_identity", "ghost_wardrobe", "ghost_partial", "other_ghost",
+               "protagonist", "supporting", "character", "environment", "continuity", "g02x", "g03x"),
+}
+ROLE_CODES = (("MAIN CHARACTER", "PROTAGONIST_IDENTITY"), ("SUPPORTING CHARACTER", "SUPPORTING_CHARACTER_IDENTITY"),
+              ("CHARACTER", "CHARACTER_IDENTITY"), ("EPISODE GHOST WARDROBE", "EPISODE_GHOST_WARDROBE"),
+              ("EPISODE GHOST PARTIAL", "PARTIAL_GHOST_REFERENCE"), ("EPISODE GHOST", "EPISODE_GHOST_IDENTITY"),
+              ("SILENT GHOST FACE", "CANONICAL_GHOST_IDENTITY"), ("FURIOUS GHOST FACE", "FURIOUS_ANATOMY_REFERENCE"),
+              ("ATTACK EXPRESSION", "ATTACK_EXPRESSION_ONLY"), ("GHOST FULL BODY", "GHOST_BODY_PROPORTIONS"),
+              ("ENVIRONMENT", "ENVIRONMENT_CONTINUITY"), ("CONTINUITY", "PREVIOUS_SCENE_CONTINUITY"),
+              ("STYLE BASE", "EPISODE_STYLE_BASE"), ("THUMBNAIL COMPOSITION", "THUMBNAIL_COMPOSITION"))
 
 
-def _role_order(plan):
-    order = THUMB_ROLE_ORDER if plan.thumbnail else STORY_ROLE_ORDER
+def role_code(role):
+    return next((code for prefix, code in ROLE_CODES if role.startswith(prefix)), "OWNER_ASSIGNED")
 
-    def rank(role):
-        return next((i for i, r in enumerate(order) if role.startswith(r)), len(order))
-    return rank
+
+def _neg_use(text, start, end):
+    """'Do not use X', 'without X', 'X must not be used' or 'keep X out': the mention excludes X."""
+    before, after = text[max(0, start - 40):start], text[end:end + 70]
+    return bool(NEG_USE_RE.search(before) or NEG_AFTER_USE_RE.match(after) or
+                (re.search(r"\bkeep\s+(?:the\s+)?$", before, re.I) and re.match(r"\s+(?:out|away)\b", after, re.I)))
+
+
+POSTER_ANCHOR_RE = {"poster_98": re.compile(r"\b9\.8\b"), "poster_95": re.compile(r"\b9\.5\b"),
+                    "poster_download_1": re.compile(r"\bdownload\s*\(1\)|\bthird\b", re.I)}
+
+
+def _poster_mentions(text):
+    """[(key, negated)] for every poster the text names: filename, rating phrase or 'Design X'. The negation is
+    read at the name itself ('Use the 9.8 poster; do not use the 9.5 poster' requests only 9.8)."""
+    found, spans = [], []
+    for key in POSTER_ASSETS:
+        stem = REFERENCE_ASSETS[key].rsplit(".", 1)[0]
+        for m in re.finditer(re.escape(stem) + r"(?:\.(?:png|jpe?g))?", text, re.I):
+            spans.append((m.start(), m.end()))
+            found.append((m.start(), key, _neg_use(text, m.start(), m.end())))
+    for key, rx in POSTER_PHRASES:
+        for m in rx.finditer(text):
+            anchor = POSTER_ANCHOR_RE[key].search(text, m.start(), m.end())
+            a, b = (anchor.start(), anchor.end()) if anchor else (m.start(), m.end())
+            if any(x <= a < y for x, y in spans):
+                continue
+            found.append((a, key, _neg_use(text, a, b) or _neg_use(text, m.start(), m.end())))
+    return [(key, neg) for _, key, neg in sorted(found)]
 
 
 def _poster_requests(text):
-    keys = []
-    for key, name in REFERENCE_ASSETS.items():
-        if key in POSTER_ASSETS and name.casefold() in text.casefold():
-            keys.append(key)
-    for key, rx in POSTER_PHRASES:
-        if key not in keys and rx.search(text):
-            keys.append(key)
-    return keys
+    """Posters the text asks for, in order. Negated mentions are not requests."""
+    return list(dict.fromkeys(key for key, neg in _poster_mentions(text) if not neg))
 
 
-def _directive(ep, n):
-    """Explicit per-item REF directive from the bold header or the lines right after the prompt."""
+def _design_negations(ep, text):
+    """Registry keys of posters the text forbids: negated filenames, rating phrases or Design letters."""
+    keys = [key for key, neg in _poster_mentions(text) if neg]
+    for m in re.finditer(r"\b(?:Design|DESIGN)\s+([A-Z])\b", text):
+        target = ep.design_map.get(m[1])
+        kind, value = resolve_token(target) if target else ("error", None)
+        if kind == "asset" and value in POSTER_ASSETS and _neg_use(text, m.start(), m.end()):
+            keys.append(value)
+    return list(dict.fromkeys(keys))
+
+
+def _directives(ep, n):
+    """[(kind, body)] with kind 'include', 'exact' or 'exclude', from the bold header and the lines after the prompt."""
     row = ep.rows.get(n, {})
-    bodies = []
-    header = (row.get("header", "") + " " + row.get("before", "").split("\n")[0])
-    for segment in re.split(r"[|·]", header):
-        m = REF_SEGMENT_RE.match(segment.strip().rstrip("*").strip())
-        if m:
-            bodies.append(m["body"])
+    texts = [seg.strip().rstrip("*").strip() for seg in
+             re.split(r"[|·]", row.get("header", "") + " " + row.get("before", "").split("\n")[0])]
     for line in row.get("tail", "").split("\n")[1:]:
         if not line.strip():
             break
-        m = REF_LINE_RE.match(line)
-        if m:
-            bodies.append(m["body"])
-    return bodies
+        texts.append(line)
+    out = []
+    for text in texts:
+        m = DIRECTIVE_RE.match(text)
+        if not m:
+            continue
+        kw, body = m["kw"].upper().replace("_", " "), m["body"].strip()
+        if re.match(r"(?:EXCLUDE|NO REF|DO NOT USE|DON'?T USE)", kw):
+            out.append(("exclude", body))
+            continue
+        exact = bool(m["only"] or kw.startswith("EXACT") or re.fullmatch(r"\s*(?:EXACT|ONLY|EXHAUSTIVE)\s*", m["paren"] or "", re.I))
+        trailing = re.search(r"\s*(?:\(\s*(?:ONLY|EXACTLY)\s*\)|\b(?:ONLY|EXACTLY))\s*\.?\s*$", body, re.I)
+        if trailing:
+            exact, body = True, body[:trailing.start()].strip()
+        out.append(("exact" if exact else "include", body))
+    return out
 
 
 def _numbered_labels(prompt):
@@ -1229,8 +1377,10 @@ def _label_target(text):
     found = []
     head = re.split(r"(?<=[.;])\s", text.strip(), maxsplit=1)[0]
     for key, name in REFERENCE_ASSETS.items():
-        if name.casefold() in head.casefold():
+        if name.casefold() in head.casefold() or name.rsplit(".", 1)[0].casefold() + "." in head.casefold():
             found.append(("asset", key))
+    for m in REGISTRY_ALIAS_RE.finditer(head):
+        found.append(("alias", f"{m['a'].upper()}{m['k']}"))
     for m in IMG_TOKEN_RE.finditer(head):
         found.append(("image", int(m[1])))
     for m in re.finditer(r"\b[A-Z][A-Z0-9_.()-]{4,}\b", head):
@@ -1252,220 +1402,387 @@ def _label_target(text):
 MAJOR_SPLIT_RE = re.compile(r";|\b(?:while|whereas|but|as|when|until|before|after|because)\b", re.I)
 PRONOUN_HEAD_RE = re.compile(r"^\W*(?:(?:then|and|also|again|suddenly|slowly|now|finally)\s+)*"
                              r"(?:she|her|hers|it|its|the ghost|the nun)\b", re.I)
-GHOST_PART_RE = re.compile(
-    r"\b(?:hand|hands|fingers|finger|fist|feet|foot|arm|arms|nails?|palm|wrist|shadow|reflection|silhouette|"
-    r"sleeve|hem|hair)\s+of\s+(?:the\s+)?$", re.I)
 # The face reference follows the face: expression words decide first, actions only when the face is not described.
+# Teeth and fangs count only when shown or used ("bared teeth", "showing sharp teeth", "biting"): a ghost's fixed
+# description ("ash-grey skin and sharp teeth") repeats in calm frames too.
 FURIOUS_FACE_RE = re.compile(
     r"\b(?:furious\w*|fury|rage|raging|enraged|angry|anger|snarl\w*|shriek\w*|scream\w*|roar\w*|hiss\w*|"
-    r"bared teeth|teeth bared|(?:jaws?|mouth) (?:gaping|wide open|open wide|opens? wide)|gaping mouth|ferocious\w*)\b", re.I)
+    r"(?:bar(?:es|ed|ing)|expos(?:es|ed|ing)|show(?:s|ed|ing)|reveal(?:s|ed|ing)?|gnash(?:es|ed|ing)|"
+    r"snap(?:s|ped|ping)|grit(?:s|ted|ting)|clench(?:es|ed|ing)) (?:(?:her|his|its|their) )?(?:[\w-]+ ){0,3}?"
+    r"(?:teeth|fangs)|(?:lips?|mouth) (?:peel|peels|peeled|peeling|curl|curls|curled|curling|pull|pulls|pulled) back|"
+    r"(?:teeth|fangs) (?:are )?(?:bared|exposed|showing|gnashing|snapping|clenched)|"
+    r"bit(?:es|ing)\b(?! (?:marks?|wounds?|scars?|cold|wind|chill|frost|air))|(?:to|will|would|about to) bite|"
+    r"bites? (?:down|into|at|through)|sinks? (?:her|his|its) (?:teeth|fangs)|"
+    r"(?:jaws?|mouth) (?:is |are )?(?:gaping|wide open|open wide|opens? wide|stretch(?:es|ed|ing)? (?:wide|open)|"
+    r"unhing\w*|drops? open|falls? open|hangs? open)|gaping mouth|open-mouthed|ferocious\w*)\b",
+    re.I)
 CALM_FACE_RE = re.compile(
     r"\b(?:expressionless|emotionless|impassive|serene\w*|blank (?:face|stare|expression|eyes)|"
-    r"(?:calm|neutral|still) (?:face|expression|stare|gaze))\b", re.I)
+    r"(?:calm|neutral|still|quiet) (?:face|expression|stare|gaze)|"
+    r"(?:her|his|its) face (?:is |stays |remains |kept )?(?:calm|blank|expressionless|emotionless|neutral|serene|"
+    r"unmoving|impassive|still(?= *(?:[,.;]|and\b))))", re.I)
+# Quiet wording outweighs an attack verb alone ("lunges silently"), never an explicit furious face. Only adverbs
+# of the ghost's own action count: "the room falls silent" says nothing about her.
+QUIET_RE = re.compile(r"\b(?:silently|soundlessly|noiselessly|without (?:a|any) sound|in (?:total |complete )?silence|"
+                      r"(?:her|his|its) (?:mouth|lips) (?:stays? |remains? )?(?:closed|shut|sealed|pressed))\b", re.I)
+FACE_ADJ = (r"(?:pale|white|grey|gray|ashen|ash-grey|ash-gray|twisted|contorted|wide|hollow|black|red|glowing|"
+            r"bloodshot|sunken|rotting|rotted|bloody|blank|empty|milky|dead|lifeless|staring|furious|calm|"
+            r"expressionless|cracked|veined|burned|scarred|wrinkled|gaunt|grinning|snarling|screaming|smiling|weeping|"
+            r"tear-streaked|bruised|swollen|decayed|skeletal|bulging|unblinking|blind|clouded|glassy|yellow|"
+            r"white-eyed|lidless|fixed)")
+# A described face is a shown face: "her face pale and twisted", "her hollow eyes fixed on Riya", "revealing her
+# pale face". A face merely pointing somewhere ("her face and heels pointing up toward the lane") is not.
+FACE_DESC_RE = re.compile(
+    r"\b(?:her|his|its)\s+(?:" + FACE_ADJ + r"[\s,]+(?:and\s+)?){1,3}(?:face|eyes|eye sockets)\b|"
+    r"\b(?:her|his|its)\s+(?:face|eyes)\s+(?:is\s+|are\s+|look\s+|looks\s+)?" + FACE_ADJ + r"\b|"
+    r"\breveal(?:s|ing|ed)?\s+(?:her|his|its)\s+(?:[\w-]+\s+){0,2}?(?:face|eyes)\b|"
+    r"\b(?:turns?|turning|turned|spins?|whirls?)\s+(?:a?round\s+)?(?:to\s+face\b|(?:her|his|its)\s+(?:[\w-]+\s+)?"
+    r"face\s+(?:to|toward|towards)\b)|"
+    r"\b(?:stares?|staring|glares?|glaring|gazes?|gazing|peers?|peering|looks?|looking)\s+(?:straight\s+|directly\s+|"
+    r"right\s+|unblinkingly\s+|silently\s+|down\s+|up\s+)?(?:at|into|toward|towards)\b", re.I)
 ATTACK_RE = re.compile(
     r"\b(?:attack\w*|lung(?:e|es|ing)|pounc\w+|charg(?:es|ing)(?: at| toward)?|grab(?:s|bing)|strik(?:es|ing)|"
     r"clawing|claws out|aggressive\w*|violent\w*|rush(?:es|ing) at)\b", re.I)
+SHE_HEAD_RE = re.compile(r"^\W*(?:(?:then|and|also|again|suddenly|slowly|now|finally)\s+)*(?:she|her)\b", re.I)
+FEMALE_PERSON_RE = re.compile(
+    r"\b(?:woman|women|lady|ladies|girl|girls|female|mother|daughter|sister|wife|bride|grandmother|grandma|granny|"
+    r"widow|aunt|aunty|auntie|maid|queen|princess|nun|nurse|actress|nani|dadi|amma|ammi|maa|mausi|chachi|bua|"
+    r"bhabhi|didi|behen|ladki|policewoman|landlady|schoolgirl|madam|memsahib|begum|rani)\b", re.I)
 
 
-def _ghost_clauses(ep, text):
-    """Text about the WO GALI ghost: its clause from the mention on, comma parts not headed by another character,
-    and later clauses or sentences only when they start with a pronoun for the ghost."""
-    out, taking = [], False
+def _ghost_clauses(ep, text, res, resume=False):
+    """Text about one ghost: its clause from the mention on, comma parts not headed by another character,
+    and later clauses or sentences only when they start with a pronoun for the ghost. With resume, a later
+    pronoun sentence continues the ghost's text even after a clause about someone else (the caller has
+    established that the pronoun can only mean this ghost)."""
+    out, taking, seen = [], False, False
     for a, b, sentence in _sentences(text):
-        taking = taking and bool(PRONOUN_HEAD_RE.match(sentence))
+        taking = (taking or (resume and seen)) and bool(PRONOUN_HEAD_RE.match(sentence))
         for major in MAJOR_SPLIT_RE.split(sentence):
             if not major.strip():
                 continue
-            hit = next((m for rx in ep.ghost_res for m in rx.finditer(major)
+            hit = next((m for rx in res for m in rx.finditer(major)
                         if not _negated(major, m.start(), m.end())), None)
             if hit:
-                taking, major = True, major[hit.start():]
+                taking, seen, major = True, True, major[hit.start():]
             elif taking and not PRONOUN_HEAD_RE.match(major):
                 taking = False
             if not taking:
                 continue
             for part in re.split(r",", major):
                 head = " ".join(part.split()[:4])
-                if any(c.pattern.match(head) for c in ep.characters.values()):
+                if any(c.pattern.match(head) for c in ep.characters.values() if not c.ghost):
                     continue          # "..., Riya screaming in terror" describes Riya, not the ghost
                 out.append(part)
     return " ".join(out)
 
 
-def _ghost_choice(ep, n):
-    """([keys], evidence, problem) for the permanent WO GALI ghost; ([], '', '') when it is not in the scene."""
-    mentions = ep.ghost_mentions(n)
-    if not mentions:
-        return [], "", ""
-    prompt = ep.items[n]
-    sents = ep.sentences[n]
-    chunks, camera_text = [], []
-    for i, (a, b, s) in enumerate(sents):
-        if any(a <= pos < b for pos, _ in mentions):
-            follow = sents[i + 1][2] if i + 1 < len(sents) and PRONOUN_HEAD_RE.match(sents[i + 1][2]) else ""
-            chunks.append(s + (" " + follow if follow else ""))
-        if CAMERA_RE.search(s):
-            camera_text.append(s)
-    for label, segment in ep.labeled(n):
-        if re.fullmatch(r"ghost", label, re.I) and any(rx.search(segment) for rx in ep.ghost_res):
-            chunks.append(segment)
-    gtext = " ".join(_ghost_clauses(ep, chunk) for chunk in chunks)
-    ctext = " ".join(camera_text)
-    furious_face, calm_face = _cue(FURIOUS_FACE_RE, gtext), _cue(CALM_FACE_RE, gtext)
-    # A hand or foot of the ghost shows no face; the full-body reference keeps skin and garment consistent.
-    parts_only = all(GHOST_PART_RE.search(prompt[max(0, pos - 30):pos]) for pos, _ in mentions)
-    hidden = parts_only or _cue(FACE_HIDDEN_RE, gtext)
-    face_only = _cue(FACE_ONLY_RE, gtext) or (_cue(FACE_ONLY_RE, ctext) and not _cue(FULL_BODY_RE, gtext))
-    body = (_cue(FULL_BODY_RE, gtext) or _cue(FULL_BODY_RE, ctext)) and not face_only
-    if furious_face and calm_face and not hidden:
-        return [], "", ("WO GALI ghost face is described both as furious and as calm; add REF: GHOST_SILENT "
-                        "or REF: GHOST_FURIOUS to this item")
-    if furious_face or calm_face:
-        furious, basis = furious_face, "face described as furious" if furious_face else "face described as calm"
-    else:
-        furious = _cue(ATTACK_RE, gtext)
-        basis = "attack action" if furious else "no attack or fury cue"
-    keys = []
-    if not hidden:
-        keys.append("ghost_furious" if furious else "ghost_silent")
-    if body or hidden:
-        keys.append("ghost_full_body")
-    why = (f"WO GALI ghost named ({mentions[0][1]!r}); expression={'furious' if furious else 'silent'} ({basis})"
-           f"{'; face not visible' if hidden else ''}; body={'full' if body or hidden else 'not required'}")
-    return keys, why, ""
+class GhostState:
+    """Folder 2 anchors established for one ghost by the images already planned before the current one."""
+
+    def __init__(self):
+        self.g1 = self.face = self.costume = self.first = None
+        self.partials: List[int] = []
+        self.first_done = False
+
+    @property
+    def identity(self):
+        """IMG-G1: the image Rule 4 uploads as the ghost's identity. The face anchor replaces the first
+        anchor once a later frame has established the face."""
+        return self.face if self.face is not None else self.g1
 
 
-def _add_asset(plan, key, evidence, explicit=False, role=""):
-    plan.add(asset=key, role=role or ASSET_ROLE[key], use=ASSET_USE[key], evidence=evidence, explicit=explicit)
+class AnchorRegistry:
+    """EPISODE_BASE_ANCHOR, PROTAGONIST_ANCHOR (IMG-P1), SUPPORTING_CHARACTER_ANCHORS (IMG-S1, IMG-S2, ...),
+    FIRST_GHOST_APPEARANCE, GHOST_FACE_ANCHOR, GHOST_COSTUME_ANCHOR, EPISODE_GHOST_ANCHOR (IMG-G1),
+    ENVIRONMENT_ANCHORS and the thumbnail design. Built in strict numeric order, so every anchor is an
+    earlier image of the same episode."""
 
+    def __init__(self, ep, episode):
+        self.ep, self.episode = ep, episode
+        self.ghost = {e.key: GhostState() for e in ep.ghosts}
+        self.sightings = {n: {e.key: ghost_sighting(ep, n, e) for e in ep.ghosts} for n in sorted(ep.items)}
+        self.ghost_frames = {n for n, row in self.sightings.items() if any(s.visible for s in row.values())}
+        self.environment: List[int] = []
+        self.previous: Dict[int, List[int]] = {}
+        humans = [c for c in ep.characters.values() if not c.ghost]
+        story = set(ep.story)
+        main = [c for c in humans if c.main]
+        support = sorted((c for c in humans if not c.main and c.anchor(10 ** 6, story)[0] is not None),
+                         key=lambda c: (c.anchor(10 ** 6, story)[0], c.key))
+        self.protagonist = main[0] if main else None
+        self.supporting = support
 
-def _explicit(plan, ep, tokens, origin):
-    plan.origin = origin
-    plan.refs.clear()
-    seen = set()
-    for token, role in tokens:
-        kind, value = resolve_token(token)
-        if kind == "none":
-            if len(tokens) > 1:
-                plan.blocked.append("REF directive mixes NONE with other references")
-            continue
-        if kind == "error":
-            plan.blocked.append(f"{value} in REF directive (use IMG-NN, a registry key such as GHOST_SILENT, or an exact filename)")
-            continue
-        ident = (kind, value)
-        if ident in seen:
-            plan.notes.append(f"duplicate reference {token!r} merged")
-            continue
-        seen.add(ident)
-        if kind == "asset":
-            _add_asset(plan, value, f"explicit {origin}", True, role.upper() if role else "")
-            if role:
-                plan.find(asset=value).uses[:] = [f"{role} ({ASSET_USE[value]})"]
-        else:
-            where = f"IMG-{value:02d} of this episode"
-            if not role:
-                use = f"continuity with {where}, as named by the blueprint"
-            elif re.search(r"environment|location|setting|room|corridor|street|interior|exterior|place|background", role, re.I):
-                use = f"the established {role} and its spatial continuity ({where})"
-            else:
-                use = f"the exact established appearance of {role} ({where})"
-            ref = plan.add(image=value, role=role.upper() if role else "EXPLICIT CONTINUITY", use=use,
-                           evidence=f"explicit {origin}", explicit=True)
-            ref.explicit = True
+    def canonical(self, char):
+        return char.anchor(10 ** 6, set(self.ep.story))[0]
 
+    def aliases(self, n):
+        """Internal routing names that resolve before image n: P1, S1, S2, ..., G1."""
+        out = {}
+        if self.protagonist is not None:
+            m = self.protagonist.anchor(n, set(self.ep.story))[0]
+            if m is not None:
+                out["P1"] = m
+        for i, c in enumerate(self.supporting, 1):
+            m = c.anchor(n, set(self.ep.story))[0]
+            if m is not None:
+                out[f"S{i}"] = m
+        primary = self.ep.approved_ghost or next(iter(self.ep.ghosts), None)
+        if primary is not None and self.ghost[primary.key].identity is not None:
+            out["G1"] = self.ghost[primary.key].identity
+        return out
 
-def plan_item(ep, n):
-    plan = RefPlan(n, n in ep.thumbs)
-    prompt = ep.items[n]
-    directives = _directive(ep, n)
-    labels = _numbered_labels(prompt)
-    if directives:
-        tokens = [t for body in directives for t in split_tokens(body)]
-        _explicit(plan, ep, tokens, "REF directive")
-        if len(directives) > 1:
-            plan.notes.append(f"{len(directives)} REF directives combined in order")
-        if labels:
-            # Both exist: the prompt's own numbering must describe the same attachments in the same order.
-            plan.label_targets = [_label_target(text) for _, text in labels]
-    elif labels:
-        numbers = [k for k, _ in labels]
-        if numbers != list(range(1, len(numbers) + 1)):
-            plan.blocked.append(f"prompt REFERENCE IMAGE numbering {numbers} is not 1..{len(numbers)}")
-        tokens = []
-        for k, text in labels:
-            target = _label_target(text)
-            if target is None:
-                plan.blocked.append(f"REFERENCE IMAGE {k} in the prompt does not name exactly one asset "
-                                    "(add IMG-NN, a registry key or an exact filename)")
+    def record(self, n, plan=None):
+        """Register the anchors image n establishes once it has been generated and saved.
+        The approved WO GALI ghost's anchors come only from frames generated with her identity source: G01 (face
+        anchor), G01 or G02 (identity anchor), G03 (body) or an established episode anchor. A frame drawn without
+        them (REF: NONE, an exhaustive REF list or exclusions) is recorded as an appearance only, like IMG-01."""
+        if n in self.ep.thumbs:
+            return
+        refs = plan.refs if plan is not None else []
+        assets = {r.asset for r in refs if r.asset}
+        images = {r.image for r in refs if r.image is not None}
+        for e in self.ep.ghosts:
+            s, st = self.sightings[n][e.key], self.ghost[e.key]
+            if not s.visible:
                 continue
-            tokens.append((f"IMG-{target[1]:02d}" if target[0] == "image" else target[1], ""))
-        _explicit(plan, ep, tokens, "prompt REFERENCE IMAGE labels")
-        plan.numbered = True
-        plan.label_targets = [_label_target(text) for _, text in labels]
-    else:
-        _auto(plan, ep, n)
-    _validate(plan, ep)
-    if labels and [k for k, _ in labels] != list(range(1, len(labels) + 1)) and plan.origin == "REF directive":
-        plan.blocked.append(f"prompt REFERENCE IMAGE numbering {[k for k, _ in labels]} is not 1..{len(labels)}")
-    if labels and plan.label_targets is not None:
-        # After REUSE folding and duplicate merges, label k must still be attachment k.
-        resolved = [(kind, ep.reuse.get(v, v) if kind == "image" and v not in ep.items else v)
-                    for kind, v in (t or ("?", None) for t in plan.label_targets)]
-        listed = [("image", r.image) if r.image is not None else ("asset", r.asset) for r in plan.refs]
-        if resolved == listed:
-            plan.numbered = True
+            if st.first is None:
+                st.first = n
+            if n > 1:
+                st.first_done = True
+            if n == 1 and e.approved:
+                continue          # Rule 1: an unreferenced IMG-01 ghost is never a canonical identity
+            level = s.anchor
+            if e.approved:
+                # The face anchor needs the canonical silent face (G01, as every Rule 3 frame has) or the existing
+                # face anchor: a Rule 4 attack frame with G02 never becomes IMG-G1 for later calm frames.
+                face_ref = "ghost_silent" in assets or st.face in images
+                ident_ref = face_ref or "ghost_furious" in assets or st.g1 in images
+                body_ref = ident_ref or "ghost_full_body" in assets or st.costume in images
+                any_ref = body_ref or bool(images & set(st.partials))
+            else:
+                # An episode-specific ghost has no permanent reference: its first clear frame is its anchor.
+                face_ref = ident_ref = body_ref = any_ref = True
+            if level in ANCHOR_WORTHY and ident_ref:
+                st.g1 = st.g1 or n
+            if level in ("FULL", "FACE") and face_ref:
+                st.face = st.face or n
+            if level in BODY_SEEN and body_ref:
+                st.costume = st.costume or n
+            if level not in ANCHOR_WORTHY and level != "NONE" and any_ref:
+                st.partials.append(n)
+            if plan is not None and level != "NONE" and not any_ref:
+                plan.notes.append(f"{e.label} is shown without G01, G02, G03 or an episode ghost anchor: recorded as "
+                                  "an appearance only, never as an episode ghost anchor")
+            elif plan is not None and level in ("FULL", "FACE") and not face_ref and st.face is None:
+                plan.notes.append(f"{e.label}: not a GHOST_FACE_ANCHOR (generated without G01 or an episode face "
+                                  "anchor)")
+
+    def snapshot(self):
+        out = {"EPISODE_BASE_ANCHOR": "IMG-01"}
+        if self.protagonist is not None:
+            m = self.canonical(self.protagonist)
+            out["PROTAGONIST_ANCHOR"] = {"alias": "IMG-P1", "image": f"IMG-{m:02d}" if m else None,
+                                         "character": self.protagonist.label}
+        out["SUPPORTING_CHARACTER_ANCHORS"] = [
+            {"alias": f"IMG-S{i}", "image": f"IMG-{self.canonical(c):02d}", "character": c.label}
+            for i, c in enumerate(self.supporting, 1)]
+        ghosts = []
+        for e in self.ep.ghosts:
+            st = self.ghost[e.key]
+            ident = st.identity
+            ghosts.append({"ghost": e.label, "approved_wo_gali_ghost": e.approved, "reason": e.reason,
+                           "FIRST_GHOST_APPEARANCE": f"IMG-{st.first:02d}" if st.first else None,
+                           "EPISODE_GHOST_ANCHOR": f"IMG-{ident:02d}" if ident else None,
+                           "EARLIER_EPISODE_GHOST_ANCHOR": f"IMG-{st.g1:02d}" if st.g1 and st.g1 != ident else None,
+                           # IMG-01 serves this episode-specific ghost as anchor or partial reference although it
+                           # was generated without references.
+                           "PROVISIONAL_IMG01_REFERENCE": bool(not e.approved and 1 in (ident, st.g1, *st.partials)),
+                           "GHOST_FACE_ANCHOR": f"IMG-{st.face:02d}" if st.face else None,
+                           "GHOST_COSTUME_ANCHOR": f"IMG-{st.costume:02d}" if st.costume else None,
+                           "PARTIAL_GHOST_REFERENCES": [f"IMG-{m:02d}" for m in st.partials]})
+        out["GHOSTS"] = ghosts
+        out["ENVIRONMENT_ANCHORS"] = [f"IMG-{m:02d}" for m in sorted(set(self.environment))]
+        out["RELEVANT_PREVIOUS_SCENES"] = {f"IMG-{n:02d}": [f"IMG-{m:02d}" for m in ms]
+                                           for n, ms in sorted(self.previous.items()) if ms}
+        return out
+
+
+class Route:
+    """Automatic references for one image, each in a named group that fixes its upload order."""
+
+    def __init__(self):
+        self.items: List[Tuple[str, PlanRef]] = []
+        self.rule, self.category, self.notes = "RULE 2", "NORMAL", []
+        self.first_ghost = self.furious = self.conflict = False
+
+    def add(self, group, image=None, asset="", *, role, use, evidence=""):
+        for g, ref in self.items:
+            if ref.image == image and ref.asset == asset:
+                ref.add(role, use, evidence)
+                return ref
+        ref = PlanRef(image, asset)
+        ref.add(role, use, evidence)
+        self.items.append((group, ref))
+        return ref
+
+    def ordered(self):
+        order = GROUP_ORDER[self.rule if self.rule in GROUP_ORDER else "RULE 2"]
+        rank = lambda g: order.index(g) if g in order else len(order)
+        groups = {}
+        for g, ref in self.items:
+            groups[id(ref)] = min(rank(g), groups.get(id(ref), 99))
+        return [ref for g, ref in sorted(self.items, key=lambda x: (groups[id(x[1])], x[1].image if x[1].image is not None
+                                                                     else 99, list(REFERENCE_ASSETS).index(x[1].asset)
+                                                                     if x[1].asset else 0))]
+
+
+def _g01_use(s):
+    use = ("the approved WO GALI ghost's canonical facial identity: face, eyes, skin, forehead veins and facial "
+           "anatomy")
+    if s is not None and s.vis not in FACE_SEEN:
+        use += "; her face stays exactly as hidden or distant as the prompt describes"
+    return use
+
+
+def _g02_use(s, exception):
+    if exception or (s is not None and s.furious):
+        return "the required furious facial expression and sharp teeth"
+    return ("the approved furious-state facial anatomy and teeth; this scene is not furious, so never copy "
+            "its expression")
+
+
+G03_USE = "the approved ghost body proportions, silhouette, hair length and posture, never its black garment"
+
+
+def _ghost_route(ep, n, reg, r, thumb):
+    """Rules 3 and 4 for the approved WO GALI ghost, and 3-E/4-E for an episode-specific ghost."""
+    approved = ep.approved_ghost
+    row = reg.sightings[n]
+    s = row.get(approved.key) if approved else None
+    if s is not None and s.visible:
+        st = reg.ghost[approved.key]
+        face_seen, body_seen = s.vis in FACE_SEEN, s.vis in BODY_SEEN
+        label = approved.label
+        # The face is established again only where the prompt explicitly shows it (a face close-up or a
+        # described face); a frame merely read as fully visible keeps Rule 4 and the existing IMG-G1.
+        if not st.first_done or st.g1 is None or (s.face_shown and st.face is None):
+            r.rule = "RULE 3"
+            r.first_ghost = not st.first_done
+            why = ("first ghost frame after IMG-01" if not st.first_done else
+                   "no sufficient episode ghost anchor yet" if st.g1 is None else
+                   "first frame showing the ghost's face")
+            r.add("g01", asset="ghost_silent", role="SILENT GHOST FACE", use=_g01_use(s), evidence=f"Rule 3: {why}")
+            r.add("g02", asset="ghost_furious", role="FURIOUS GHOST FACE", use=_g02_use(s, False),
+                  evidence=f"Rule 3: {why}")
+            r.add("g03", asset="ghost_full_body", role="GHOST FULL BODY", use=G03_USE, evidence=f"Rule 3: {why}")
+            if st.costume is not None and body_seen:
+                r.add("ghost_wardrobe", image=st.costume, role=f"EPISODE GHOST WARDROBE ({label})",
+                      use=f"the episode ghost's established regional attire, garment color, hair and body ({label})",
+                      evidence=f"GHOST_COSTUME_ANCHOR IMG-{st.costume:02d}")
+            elif st.g1 is None and st.partials:
+                m = st.partials[-1]
+                r.add("ghost_partial", image=m, role=f"EPISODE GHOST PARTIAL ({label})",
+                      use=f"continuity of the episode ghost's partly seen appearance ({label}): skin, hair and "
+                          "garment colors", evidence=f"latest partial ghost frame IMG-{m:02d}")
+            r.furious = s.furious and face_seen
         else:
-            plan.numbered = False
-            plan.blocked.append("the prompt's REFERENCE IMAGE labels do not match the attachments one to one "
-                                "(a label repeats a picture, names a REUSE alias of another label, or the REF "
-                                "directive order differs); give every label one distinct image")
-    order = _role_order(plan)
-    for ref in plan.refs:
-        if not ref.explicit:
-            ref.order(order)
-    if plan.origin == "AUTO":
-        plan.refs.sort(key=lambda r: (min(order(x) for x in r.roles), r.image if r.image is not None else 99,
-                                      list(REFERENCE_ASSETS).index(r.asset) if r.asset else 0))
-    return plan
+            r.rule = "RULE 4"
+            ident = st.identity
+            r.add("ghost_identity", image=ident, role=f"EPISODE GHOST ({label})",
+                  use=f"the episode ghost's canonical identity and regional attire ({label}): face, hair, garment, "
+                      "garment color and body", evidence=f"EPISODE_GHOST_ANCHOR IMG-{ident:02d}")
+            if body_seen and st.costume is not None and st.costume != ident:
+                r.add("ghost_wardrobe", image=st.costume, role=f"EPISODE GHOST WARDROBE ({label})",
+                      use=f"the episode ghost's established regional attire, garment color, hair and body ({label})",
+                      evidence=f"GHOST_COSTUME_ANCHOR IMG-{st.costume:02d}")
+            if s.furious and face_seen:
+                r.furious = True
+                r.add("g02x" if thumb else "g02", asset="ghost_furious", role="ATTACK EXPRESSION",
+                      use=_g02_use(s, True), evidence=f"furious attack exception ({s.basis})")
+            if body_seen and st.costume is None:
+                r.add("g03x" if thumb else "g03", asset="ghost_full_body", role="GHOST FULL BODY", use=G03_USE,
+                      evidence="body shown before any episode image established it")
+        r.conflict = s.conflict and face_seen     # resolved or blocked in plan_item
+    # Episode-specific ghosts keep their own Folder 2 anchors, also in a frame that shows the approved ghost.
+    for e in ep.ghosts:
+        if e.approved:
+            continue
+        se = row[e.key]
+        if not se.visible:
+            continue
+        st = reg.ghost[e.key]
+        ident = st.identity
+        if ident is not None:
+            if r.rule == "RULE 2":
+                r.rule = "RULE 4-E"
+            r.add("other_ghost", image=ident, role=f"EPISODE GHOST ({e.label})",
+                  use=CHARACTER_USE["EPISODE GHOST"].format(who=e.label),
+                  evidence=f"episode-specific ghost anchor IMG-{ident:02d}"
+                           + (" (provisional: IMG-01 was generated without references)" if ident == 1 else "")
+                           + f"; WO GALI references not used ({e.reason})")
+        else:
+            if r.rule == "RULE 2":
+                r.rule = "RULE 3-E"
+                r.first_ghost = st.first is None or st.first == 1
+            if st.partials:
+                m = st.partials[-1]
+                r.add("other_ghost", image=m, role=f"EPISODE GHOST PARTIAL ({e.label})",
+                      use=f"continuity of the partly seen appearance of this episode's ghost ({e.label})",
+                      evidence=f"latest partial appearance IMG-{m:02d}"
+                               + (" (provisional: IMG-01 was generated without references)" if m == 1 else ""))
+    return s if s is not None and s.visible else None
 
 
-def _auto(plan, ep, n):
+def _character_anchor(char, n, ep, reg, ghost_free):
+    """(image, why): the character's first prominent earlier image; for a ghost-free scene the first ghost-free one."""
+    m, why = char.anchor(n, set(ep.story))
+    if m is None or not ghost_free or m not in reg.ghost_frames:
+        return m, why
+    clean = [k for k, strong, _ in char.intros if strong and k < n and k in ep.story and k not in reg.ghost_frames]
+    if clean:
+        return clean[0], f"first prominent ghost-free description in IMG-{clean[0]:02d} (IMG-{m:02d} also shows a ghost)"
+    return m, why + "; no ghost-free alternative"
+
+
+def _route(ep, n, reg):
+    """Automatic dual-folder references for image n under Rules 2 to 5."""
+    r = Route()
     prompt = ep.items[n]
-    usable = set(ep.story)
-    named_assets = [k for k, name in REFERENCE_ASSETS.items() if name.casefold() in prompt.casefold()]
-    # Characters with a learned handle, each with a separate identity anchor.
+    thumb = n in ep.thumbs
+    s = _ghost_route(ep, n, reg, r, thumb)
+    ghost_here = n in reg.ghost_frames
+    ghost_free = not ghost_here and not thumb
+    ghost_res = [rx for e in ep.ghosts for rx in e.res]
     present = []
     for char in ep.characters.values():
-        if not ep.mentions(n, char):
+        if char.ghost or not ep.mentions(n, char):
             continue
-        m, why = char.anchor(n, usable)
+        m, why = _character_anchor(char, n, ep, reg, ghost_free)
         if m is None:
             continue
-        role = "EPISODE GHOST" if char.ghost else "MAIN CHARACTER" if char.main else "SUPPORTING CHARACTER"
-        if char.override and char.override[1]:
-            role = char.override[1].upper() if not re.search(r"main|support|ghost", char.override[1], re.I) else role
+        role = "MAIN CHARACTER" if char.main else "SUPPORTING CHARACTER"
+        if char.override and char.override[1] and not re.search(r"main|support|ghost", char.override[1], re.I):
+            role = char.override[1].upper()
         present.append(char)
-        plan.add(image=m, role=f"{role} ({char.label})", use=CHARACTER_USE.get(role, "{who}").format(who=char.label),
-                 evidence=f"{char.label}: {why}")
-    if plan.thumbnail:
-        # A thumbnail may describe the main character or the episode ghost without the usual handle.
+        r.add("protagonist" if char.main else "supporting", image=m, role=f"{role} ({char.label})",
+              use=CHARACTER_USE.get(role, CHARACTER_USE["CHARACTER"]).format(who=char.label),
+              evidence=f"{char.label}: {why}")
+    if thumb:
+        # A thumbnail may describe the main character without the usual handle.
         segments = {label.lower(): text for label, text in ep.labeled(n)}
-        wanted = [("main character", [c for c in ep.characters.values() if c.main]),
-                  ("ghost", [c for c in ep.characters.values() if c.ghost])]
-        for label, chars in wanted:
-            text = segments.get(label)
-            if text is None or len(chars) != 1 or chars[0] in present or any(rx.search(text) for rx in ep.ghost_res):
-                continue
-            char = chars[0]
-            m, why = char.anchor(n, usable)
-            if m is not None and PERSON_CUE_RE.search(text):
-                role = "EPISODE GHOST" if char.ghost else "MAIN CHARACTER"
-                present.append(char)
-                plan.add(image=m, role=f"{role} ({char.label})", use=CHARACTER_USE[role].format(who=char.label),
-                         evidence=f"thumbnail '{label.title()}:' segment describes {char.label}; {why}")
+        text = segments.get("main character")
+        mains = [c for c in ep.characters.values() if c.main and not c.ghost]
+        if text is not None and len(mains) == 1 and mains[0] not in present and PERSON_CUE_RE.search(text):
+            m, why = mains[0].anchor(n, set(ep.story))
+            if m is not None:
+                present.append(mains[0])
+                r.add("protagonist", image=m, role=f"MAIN CHARACTER ({mains[0].label})",
+                      use=CHARACTER_USE["MAIN CHARACTER"].format(who=mains[0].label),
+                      evidence=f"thumbnail 'Main character:' segment describes {mains[0].label}; {why}")
     # Unnamed recurring people and environments through verbatim descriptions.
     env_votes, env_cover = collections.Counter(), collections.Counter()
-    people: Dict[int, List[Tuple[int, int, str]]] = collections.defaultdict(list)
+    people: Dict[int, List[Tuple[int, int, str, str]]] = collections.defaultdict(list)
     for m, a, b, words, sidx in ep.passages(n):
         s_start, s_end, sentence = ep.sentences[n][sidx]
         phrase = [t[0] for t in ep.tokens[n][a:b + 1]]
@@ -1475,13 +1792,15 @@ def _auto(plan, ep, n):
         start_char = ep.tokens[n][a][2]
         near = sentence[:max(0, start_char - s_start)].split()[-12:] + phrase[:6]
         if not in_setting and PERSON_CUE_RE.search(" ".join(near)) and not names_char and words >= PERSON_PASSAGE_MIN:
-            if any(rx.search(sentence) for rx in ep.ghost_res):
+            if any(rx.search(sentence) for rx in ghost_res + list(ep.alias_res)) or GENERIC_GHOST_RE.search(sentence):
                 continue
-            holders = ep.holders_of(n, a, b)
+            holders = [h for h in ep.holders_of(n, a, b) if h in ep.story]
+            if ghost_free and any(h not in reg.ghost_frames for h in holders):
+                holders = [h for h in holders if h not in reg.ghost_frames]
             anchor = next((h for h in holders if ep.sentence_strength(h, phrase)), holders[0] if holders else m)
             people[sidx].append((anchor, words, snippet_text, " ".join(near)))
         elif in_setting and words >= SETTING_PASSAGE_MIN:
-            holders = ep.holders_of(n, a, b)
+            holders = [h for h in ep.holders_of(n, a, b) if h in ep.story]
             env_votes[m] += words
             for h in holders:
                 env_cover[h] += words
@@ -1492,27 +1811,33 @@ def _auto(plan, ep, n):
         cue = PERSON_CUE_RE.search(near_text)
         lead = near_text[:cue.start()].split()[-5:] if cue else []
         who = " ".join(lead + ([cue[0]] if cue else [])).strip(" ,") or found[0][2]
-        segment = next((label for label, text in ep.labeled(n) if sentence.strip()[:60] in text), "") if plan.thumbnail else ""
-        role = "MAIN CHARACTER" if re.fullmatch(r"main character", segment, re.I) else \
-            "EPISODE GHOST" if re.fullmatch(r"ghost", segment, re.I) else "CHARACTER"
         words = sum(w for _, w, _, _ in found)
-        plan.add(image=anchor, role=f"{role} ({who})", use=CHARACTER_USE[role].format(
-            who=who if role != "CHARACTER" else f"the person described as '{who}'"),
-            evidence=f"{words} words of verbatim description first seen in IMG-{anchor:02d}")
+        r.add("character", image=anchor, role=f"CHARACTER ({who})",
+              use=CHARACTER_USE["CHARACTER"].format(who=f"the person described as '{who}'"),
+              evidence=f"{words} words of verbatim description first seen in IMG-{anchor:02d}")
     if env_votes:
         # One environment anchor: an image already attached that shows the setting, else the best source.
-        held = [r.image for r in plan.refs if r.image is not None and env_cover[r.image]]
-        if held:
-            anchor = max(held, key=lambda h: (env_cover[h], -h))
-        else:
-            anchor = max(env_votes, key=lambda h: (env_votes[h], -h))
-        plan.add(image=anchor, role="ENVIRONMENT", use=ENVIRONMENT_USE,
-                 evidence=f"setting description shared with IMG-{anchor:02d} ({max(env_cover[anchor], env_votes[anchor])} words)")
+        held = [ref.image for _, ref in r.items if ref.image is not None and env_cover[ref.image]]
+        votes = dict(env_votes)
+        if ghost_free:
+            clean = [h for h in held if h not in reg.ghost_frames]
+            held = clean if clean or not held else held
+            clean_votes = {h: v for h, v in votes.items() if h not in reg.ghost_frames}
+            covered = {h: v for h, v in env_cover.items() if h not in reg.ghost_frames}
+            if not held and not clean_votes and covered:
+                clean_votes = covered
+            votes = clean_votes or votes
+        anchor = max(held, key=lambda h: (env_cover[h], -h)) if held else max(votes, key=lambda h: (votes[h], -h))
+        r.add("environment", image=anchor, role="ENVIRONMENT", use=ENVIRONMENT_USE,
+              evidence=f"setting description shared with IMG-{anchor:02d} "
+                       f"({max(env_cover[anchor], env_votes.get(anchor, 0))} words)")
     # "the same <description>" names an earlier visual element explicitly.
     for match in SAME_RE.finditer(prompt):
         words = match[1].split()
         lead = prompt[max(0, match.start() - 40):match.start()]
-        if SAME_SKIP_RE.search(match[1]) or any(c.pattern.search("the " + match[1]) for c in ep.characters.values()) or \
+        if SAME_SKIP_RE.search(match[1]) or GENERIC_GHOST_RE.search(match[1]) or \
+                any(rx.search("the " + match[1]) for rx in ghost_res) or \
+                any(c.pattern.search("the " + match[1]) for c in ep.characters.values()) or \
                 (PERSON_CUE_RE.search(match[1]) and any(c.pattern.search(lead) for c in ep.characters.values())):
             continue
         for size in range(len(words), 2, -1):
@@ -1520,110 +1845,462 @@ def _auto(plan, ep, n):
             if sum(w.lower() not in STOPWORDS for w in words[:size]) < 2:
                 continue
             rx = _phrase_re(phrase)
-            source = next((m for m in ep.story if m < n and rx.search(ep.items[m])), None)
+            holders = [m for m in ep.story if m < n and rx.search(ep.items[m])]
+            clean = [m for m in holders if m not in reg.ghost_frames] if ghost_free else []
+            source = clean[0] if clean else holders[0] if holders else None
             if source is not None:
-                plan.add(image=source, role=f"CONTINUITY (the same {phrase})",
-                         use=f"continuity of the same {phrase}", evidence=f"'the same {phrase}' first appears in IMG-{source:02d}")
+                r.add("continuity", image=source, role=f"CONTINUITY (the same {phrase})",
+                      use=f"continuity of the same {phrase}",
+                      evidence=(f"'the same {phrase}' first appears in IMG-{source:02d}" if source == holders[0] else
+                                f"'the same {phrase}' first appears in IMG-{holders[0]:02d}, which shows a ghost; "
+                                f"IMG-{source:02d} is the first ghost-free image with it"))
+                reg.previous.setdefault(n, []).append(source)
                 break
-    # Permanent WO GALI ghost.
-    ghost_named = [k for k in named_assets if k in GHOST_ASSETS]
-    if ghost_named:
-        for key in ghost_named:
-            _add_asset(plan, key, "registered filename named in the prompt", True)
+    if DIRECT_CONTINUATION_RE.search(prompt) and not thumb:
+        earlier = [m for m in ep.story if m < n]
+        if earlier:
+            m = earlier[-1]
+            r.add("continuity", image=m, role=f"CONTINUITY (previous scene IMG-{m:02d})",
+                  use=f"direct continuity with the previous scene (IMG-{m:02d}): positions, objects and lighting state",
+                  evidence=f"the prompt continues directly from IMG-{m:02d}")
+            reg.previous.setdefault(n, []).append(m)
+    env = [ref.image for g, ref in r.items if g == "environment"]
+    reg.environment += env
+    if thumb:
+        r.rule, r.category = "RULE 5", "THUMBNAIL"
+    elif s is not None and s.visible:
+        base = ("ATTACK" if r.rule == "RULE 4" and r.furious else "GHOST" if r.rule == "RULE 4" else
+                "FIRST GHOST" if r.first_ghost else "GHOST ESTABLISH")
+        suffix = {"PARTIAL": " (PARTIAL)", "SHADOW": " (SHADOW)", "REFLECTION": " (REFLECTION)",
+                  "DISTANT": " (DISTANT)"}.get(s.vis, "")
+        r.category = base + suffix
+    elif r.rule in ("RULE 3-E", "RULE 4-E"):
+        r.category = "EPISODE GHOST (FIRST)" if r.rule == "RULE 3-E" else "EPISODE GHOST"
     else:
-        keys, why, problem = _ghost_choice(ep, n)
+        groups = {g for g, _ in r.items}
+        r.category = ("SUPPORT" if "supporting" in groups else "NORMAL" if "protagonist" in groups else
+                      "CHARACTER" if "character" in groups else "ENVIRONMENT" if groups & {"environment", "continuity"}
+                      else "NO REFERENCES")
+    return r
+
+
+def _design(ep, n, episode):
+    """(registry key or None, design letter, reason, problem) for a thumbnail item."""
+    text = ep.header(n) + " " + ep.items[n]
+    requested = list(_poster_requests(text))
+    letters = [m[1] for m in re.finditer(r"\b(?:Design|DESIGN)\s+([A-Z])\b", text) if not _neg_use(text, m.start(), m.end())]
+    for letter in dict.fromkeys(letters):
+        target = ep.design_map.get(letter)
+        if target is None:
+            return None, letter, "", (f"Design {letter} is requested but only Designs "
+                                      f"{', '.join(sorted(ep.design_map))} are defined")
+        kind, value = resolve_token(target)
+        if kind != "asset" or value not in POSTER_ASSETS:
+            return None, letter, "", f"Design {letter} maps to {target!r}, which is not a registered poster"
+        if value not in requested:
+            requested.append(value)
+    if len(requested) > 1:
+        names = " and ".join(REFERENCE_ASSETS[k] for k in requested)
+        return None, "", "", f"two thumbnail designs requested ({names}); a thumbnail uses exactly one poster"
+    if requested:
+        key = requested[0]
+        return key, _design_letter(ep, key), "explicit request in the thumbnail prompt", ""
+    if NO_POSTER_RE.search(text):
+        return None, "", "the thumbnail prompt asks for no poster reference", ""
+    if not episode:
+        return None, "", "", "the episode number is unknown, so the design rotation cannot be applied"
+    letter = {1: "A", 2: "B", 0: "C"}[episode % 3]
+    key = resolve_token(ep.design_map.get(letter, DESIGN_POSTERS[letter]))[1]
+    return key, letter, f"rotation: episode {episode} % 3 = {episode % 3} -> Design {letter}", ""
+
+
+def _design_letter(ep, key):
+    return next((letter for letter, target in sorted(ep.design_map.items()) if resolve_token(target)[1] == key),
+                POSTER_DESIGN.get(key, ""))
+
+
+# "no text, no captions", "without any letters or title": a negation also covers text words joined to it.
+TEXT_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|without|nor|free of)\s+(?:(?:any|other|more|visible|text|words?|letters?|lettering|titles?|"
+    r"captions?|typography|logos?|watermarks?|banners?|signs?)[\s,]+(?:(?:or|and|nor|no)\s+)?){0,4}$", re.I)
+
+
+STRONG_TEXT_FREE_RE = re.compile(
+    r"\b(?:text-free|text free|no text at all|without any text|no lettering|no typography|no words|"
+    r"do not (?:add|write|render|include|draw|put) any (?:text|title|caption|lettering|words))\b", re.I)
+STRONG_TEXT_REQUEST_RE = re.compile(
+    r"[\"“][^\"”\n]{0,8}(?-i:[A-Z0-9])[^\"”\n]{1,60}[\"”]|\b(?:reading|reads) exactly\b|"
+    r"\b(?:title|text|caption|words|banner|headline|tagline)\s*[:=]|\bbanner reading\b|\blettering reads?\b|"
+    r"\btext baked\b|\bheadline\b|\bdevanagari\b", re.I)
+
+
+def text_mode(prompt):
+    """AS_PROMPTED unless the thumbnail prompt asks for no text. An explicit text-free statement ('text-free',
+    'no text at all') holds unless the prompt also gives exact text to render (quoted text, 'reading exactly',
+    'Title:'). Boilerplate such as 'No text, no captions, no watermark' holds only if nothing asks for text at all
+    (a title, banner, letters or caption)."""
+    def asked(rx):
+        return any(not TEXT_NEGATION_RE.search(prompt[max(0, m.start() - 60):m.start()]) for m in rx.finditer(prompt))
+    if STRONG_TEXT_FREE_RE.search(prompt):
+        return "AS_PROMPTED" if asked(STRONG_TEXT_REQUEST_RE) else "TEXT_FREE"
+    if TEXT_FREE_RE.search(prompt) and not asked(TEXT_REQUEST_RE):
+        return "TEXT_FREE"
+    return "AS_PROMPTED"
+
+
+def _in_prompt_refs(ep, n):
+    """Registered filenames and IMG-NN named in the prompt: (includes, excludes)."""
+    prompt, inc, exc = ep.items[n], [], []
+    spans = []
+    for key, name in REFERENCE_ASSETS.items():
+        stem = name.rsplit(".", 1)[0]
+        for m in re.finditer(re.escape(stem) + r"(?:\.(?:png|jpe?g))?", prompt, re.I):
+            spans.append((m.start(), m.end(), ("asset", key)))
+    for m in IMG_TOKEN_RE.finditer(prompt):
+        if not any(a <= m.start() < b for a, b, _ in spans):
+            spans.append((m.start(), m.end(), ("image", int(m[1]))))
+    labels = [(m.start(), m.end()) for m in REFERENCE_LABEL_RE.finditer(prompt)]
+    for a, b, ident in sorted(spans):
+        if ident[0] == "image" and ident[1] == n:
+            continue
+        if _neg_use(prompt, a, b):
+            exc.append(ident)
+        elif not labels:
+            inc.append(ident)
+    return list(dict.fromkeys(inc)), list(dict.fromkeys(exc))
+
+
+def _resolve(kind, value, reg, n):
+    if kind == "alias":
+        m = reg.aliases(n).get(value)
+        return ("image", m) if m is not None else ("error", f"IMG-{value} is not established before IMG-{n:02d}")
+    return kind, value
+
+
+def _token_ident(token, reg, n):
+    raw = token.strip().strip("*`'\"“”").strip()
+    a = REGISTRY_ALIAS_RE.fullmatch(raw)
+    if a:
+        return _resolve("alias", f"{a['a'].upper()}{a['k']}", reg, n)
+    return resolve_token(raw)
+
+
+def _asset_use(key, s=None, attack=False):
+    """Wording for a permanent file the owner names. Ghost files keep the regional-lock wording of Rules 3 and 4:
+    face and body only, never the black garment or the hairstyle. attack: an owner G02 asks for the expression."""
+    if key == "ghost_silent":
+        return _g01_use(s)
+    if key == "ghost_furious":
+        return _g02_use(s, attack)
+    if key == "ghost_full_body":
+        return G03_USE
+    return ASSET_USE[key]
+
+
+def _owner_use(ref, role, s=None, attack=False):
+    where = f"IMG-{ref.image:02d} of this episode" if ref.image is not None else REFERENCE_ASSETS[ref.asset]
+    if ref.asset:
+        return f"{role} ({_asset_use(ref.asset, s, attack)})"
+    if re.search(r"environment|location|setting|room|corridor|street|interior|exterior|place|background", role, re.I):
+        return f"the established {role} and its spatial continuity ({where})"
+    return f"the exact established appearance of {role} ({where})"
+
+
+def plan_item(ep, n, reg, episode=None):
+    plan = RefPlan(n, n in ep.thumbs)
+    prompt = ep.items[n]
+    directives = _directives(ep, n)
+    labels = _numbered_labels(prompt)
+    prompt_inc, prompt_exc = _in_prompt_refs(ep, n)
+    plan.text_mode = text_mode(prompt) if plan.thumbnail else "N/A"
+    plan.has_visible_ghost = n in reg.ghost_frames
+    # Exclusions from EXCLUDE lines and "do not use ..." in the prompt.
+    exclusions = list(prompt_exc)
+    for kind, body in directives:
+        if kind != "exclude":
+            continue
+        for token, _ in split_tokens(body):
+            ident = _token_ident(token, reg, n)
+            if ident[0] in ("image", "asset"):
+                exclusions.append(ident)
+            else:
+                plan.blocked.append(f"{ident[1]} in an EXCLUDE line")
+    if plan.thumbnail:
+        exclusions += [("asset", k) for k in _design_negations(ep, ep.header(n) + " " + prompt)]
+    plan.exclusions = list(dict.fromkeys(exclusions))
+    if n == 1:
+        plan.rule, plan.category = "RULE 1", "BASE"
+        if any(k != "exclude" for k, _ in directives) or labels or prompt_inc:
+            plan.notes.append("IMG-01 reference instruction not used: Rule 1 generates IMG-01 with zero uploads")
+        for e in ep.ghosts:
+            s1 = reg.sightings[1][e.key]
+            if not s1.visible:
+                continue
+            if e.approved or s1.anchor == "NONE":
+                plan.notes.append(f"{e.label} is visible in IMG-01: recorded as FIRST_GHOST_APPEARANCE only; IMG-01 is "
+                                  "never used as "
+                                  + ("the WO GALI ghost's identity anchor (Rule 1)" if e.approved else "its anchor"))
+            else:
+                use = ("provisional EPISODE_GHOST_ANCHOR" if s1.anchor in ANCHOR_WORTHY else
+                       "provisional partial ghost reference")
+                plan.notes.append(f"{e.label} (episode-specific ghost: {e.reason}) is visible in IMG-01, which is "
+                                  f"generated without references: IMG-01 becomes its {use} for later frames, never a "
+                                  "permanent or verified identity; the permanent WO GALI references are not used")
+        return plan
+    route = _route(ep, n, reg)
+    plan.rule, plan.category = route.rule, route.category
+    plan.furious = route.furious
+    for note in route.notes:
+        if note.startswith("BLOCK: "):
+            plan.blocked.append(note[7:])
+        else:
+            plan.notes.append(note)
+    approved_s = reg.sightings[n].get(ep.approved_ghost.key) if ep.approved_ghost else None
+    prompt_poster = planned_poster = None      # a poster the thumbnail prompt itself selects is never overridden
+    if plan.thumbnail:
+        key, letter, why, problem = _design(ep, n, episode)
+        plan.design_reason, planned_poster = why, key
         if problem:
             plan.blocked.append(problem)
-        for key in keys:
-            _add_asset(plan, key, why)
-    # Thumbnail composition posters only on explicit request.
-    if plan.thumbnail:
-        text = ep.header(n) + " " + prompt
-        wanted = _poster_requests(text)
-        for d in dict.fromkeys(re.findall(r"\b(?:Design|DESIGN)\s+([A-Z])\b", text)):
-            target = ep.design_map.get(d.upper())
-            if target is None:
-                plan.blocked.append(f"Design {d.upper()} is requested but no Design {d.upper()} poster mapping is "
-                                    "established (add 'DESIGN " + d.upper() + " = POSTER_98' or thumbnail_design_map)")
-                continue
-            kind, value = resolve_token(target)
-            if kind != "asset" or value not in POSTER_ASSETS:
-                plan.blocked.append(f"Design {d.upper()} maps to {target!r}, which is not a registered poster")
-                continue
-            if value not in wanted:
-                wanted.append(value)
-        for key in wanted:
-            _add_asset(plan, key, "poster explicitly requested by the blueprint")
-        if not wanted:
-            plan.notes.append("no thumbnail poster requested; none attached")
+        elif key is not None:
+            if why.startswith("explicit"):
+                prompt_poster = key
+            if ("asset", key) in plan.exclusions and why.startswith("rotation"):
+                # The blueprint forbids the rotation's poster: the next design in A, B, C order replaces it.
+                order = ["A", "B", "C"]
+                for step in (1, 2):
+                    nxt = order[(order.index(letter) + step) % 3]
+                    alt = resolve_token(ep.design_map.get(nxt, DESIGN_POSTERS[nxt]))[1]
+                    if alt in POSTER_ASSETS and ("asset", alt) not in plan.exclusions:
+                        why = f"{why}, excluded by the blueprint -> Design {nxt}"
+                        key, letter, planned_poster = alt, nxt, alt
+                        plan.design_reason = why
+                        break
+            if ("asset", key) in plan.exclusions:
+                plan.notes.append(f"Design {letter} ({REFERENCE_ASSETS[key]}) excluded by the blueprint; no poster attached")
+            else:
+                route.add("poster", asset=key, role=f"THUMBNAIL COMPOSITION (DESIGN {letter})", use=POSTER_USE,
+                          evidence=why)
+        elif why:
+            plan.notes.append(why)
     elif _poster_requests(ep.header(n) + " " + prompt):
         plan.notes.append("poster wording ignored: posters are only attached to thumbnail items")
-    for m in IMG_TOKEN_RE.finditer(prompt):
-        k = int(m[1])
-        if k != n:
-            plan.add(image=k, role="EXPLICIT CONTINUITY", use=f"continuity with IMG-{k:02d} of this episode, as named in the prompt",
-                     evidence=f"prompt names {m[0]}", explicit=True)
-    if not plan.refs:
-        plan.notes.append("no recurring character, ghost or setting detected; generated without references")
+    auto = route.ordered()
+    # Explicit references first, in the owner's order.
+    explicit: List[Tuple[Tuple[str, object], str]] = []
+    exact = False
+    include_bodies = [(k, body) for k, body in directives if k in ("include", "exact")]
+    if include_bodies:
+        plan.origin = "REF directive"
+        for kind, body in include_bodies:
+            exact = exact or kind == "exact"
+            tokens = split_tokens(body)
+            if any(resolve_token(t)[0] == "none" for t, _ in tokens):
+                if len(tokens) > 1:
+                    plan.blocked.append("REF directive mixes NONE with other references")
+                exact = True
+                continue
+            for token, role in tokens:
+                explicit.append((_token_ident(token, reg, n), role))
+        if len(include_bodies) > 1:
+            plan.notes.append(f"{len(include_bodies)} REF directives combined in order")
+    if labels:
+        numbers = [k for k, _ in labels]
+        if numbers != list(range(1, len(numbers) + 1)):
+            plan.blocked.append(f"prompt REFERENCE IMAGE numbering {numbers} is not 1..{len(numbers)}")
+        targets = []
+        for k, text in labels:
+            target = _label_target(text)
+            if target is None:
+                plan.blocked.append(f"REFERENCE IMAGE {k} in the prompt does not name exactly one asset "
+                                    "(add IMG-NN, a registry key or an exact filename)")
+                continue
+            targets.append(_resolve(*target, reg, n))
+        listed = [ident for ident, _ in explicit]
+        if explicit and listed[:len(targets)] != targets:
+            plan.blocked.append("the REF directive order differs from the prompt's REFERENCE IMAGE labels")
+        explicit = [(t, "") for t in targets] + explicit[len(targets):]
+        plan.origin = "prompt REFERENCE IMAGE labels" + (" + REF directive" if include_bodies else "")
+        plan.numbered = True
+        plan.label_count = len(targets)
+    for ident in prompt_inc:
+        if ident not in [i for i, _ in explicit]:
+            explicit.append((ident, ""))
+            plan.notes.append(f"the prompt names {_ident_name(ident)}")
+    # An owner GHOST_FURIOUS where the route has none (a frame read as calm, or a furious/calm conflict) asks for
+    # the attack expression: it is worded so and sets the furious flag. Inside Rule 3, where G02 is always
+    # attached, it keeps the scene's wording.
+    auto_assets = {r.asset for r in auto if r.asset}
+    owner_faces = {v for (k, v), _ in explicit if k == "asset" and v in ("ghost_silent", "ghost_furious")}
+    owner_furious = "ghost_furious" in owner_faces and ("ghost_furious" not in auto_assets or
+                                                       (route.conflict and owner_faces == {"ghost_furious"}))
+    seen = set()
+    for ident, role in explicit:
+        kind, value = ident
+        if kind == "error":
+            plan.blocked.append(f"{value} (use IMG-NN, IMG-P1/S1/G1, a registry key such as GHOST_SILENT, "
+                                "or an exact filename)")
+            continue
+        if ident in seen:
+            plan.notes.append(f"duplicate reference {_ident_name(ident)} merged")
+            if plan.numbered:
+                plan.blocked.append("the prompt's REFERENCE IMAGE labels repeat one picture; give every label one "
+                                    "distinct image")
+            continue
+        seen.add(ident)
+        if ident in plan.exclusions:
+            plan.blocked.append(f"{_ident_name(ident)} is both requested and excluded")
+            continue
+        ref = PlanRef(value if kind == "image" else None, value if kind == "asset" else "", explicit=True)
+        attack = value == "ghost_furious" and owner_furious
+        if role:
+            ref.add(role.upper(), _owner_use(ref, role, approved_s, attack), "owner-assigned in the blueprint")
+            ref.labelled = True
+        elif kind == "asset":
+            ref.add("ATTACK EXPRESSION" if attack else ASSET_ROLE[value], _asset_use(value, approved_s, attack),
+                    "owner-assigned in the blueprint")
+            ref.labelled = attack          # keep the attack wording when the route also has G02
+        plan.refs.append(ref)
+    if owner_furious and plan.rule in ("RULE 4", "RULE 5") and plan.find(asset="ghost_furious") is not None:
+        plan.furious = True
+        if plan.category.startswith("GHOST"):
+            plan.category = "ATTACK" + plan.category[len("GHOST"):]
+        plan.notes.append("the owner's GHOST_FURIOUS reference sets the attack expression")
+    if route.conflict:
+        # The prompt describes the WO GALI ghost's face as furious and as calm; the owner's face file decides.
+        if owner_faces == {"ghost_furious"}:
+            plan.furious = True
+            plan.notes.append("furious and calm face wording: resolved as furious by the owner's GHOST_FURIOUS reference")
+        elif owner_faces == {"ghost_silent"}:
+            plan.furious = False
+            plan.notes.append("furious and calm face wording: resolved as calm by the owner's GHOST_SILENT reference")
+        elif owner_faces:
+            plan.blocked.append("the WO GALI ghost's face is described both as furious and as calm, and the blueprint "
+                                "names both GHOST_SILENT and GHOST_FURIOUS; keep exactly one of them")
+        else:
+            plan.blocked.append("the WO GALI ghost's face is described both as furious and as calm; add "
+                                "REF: GHOST_SILENT or REF: GHOST_FURIOUS to this item")
+    _validate(plan, ep)
+    # Automatic complements: Section 15 keeps them unless the directive is explicitly exhaustive.
+    plan.exact = exact
+    if exact:
+        if auto:
+            plan.notes.append("exhaustive REF directive: automatic references not added")
+    else:
+        for ref in auto:
+            ident = ("image", ref.image) if ref.image is not None else ("asset", ref.asset)
+            if ident in plan.exclusions:
+                plan.notes.append(f"{_ident_name(ident)} excluded by the blueprint")
+                continue
+            if ref.asset in POSTER_ASSETS and any(r.asset in POSTER_ASSETS for r in plan.refs):
+                continue                       # an owner-named poster replaces the design rotation
+            existing = plan.find(ref.image, ref.asset)
+            if existing is not None:
+                # A bare owner token ("REF: IMG-01") takes the scene-specific roles; labelled and numbered
+                # owner references keep the roles the owner wrote.
+                if not plan.numbered and not existing.labelled:
+                    existing.pairs, existing.roles, existing.uses = [], [], []
+                    for role, use in ref.pairs:
+                        existing.add(role, use)
+                    existing.evidence += [e for e in ref.evidence if e not in existing.evidence]
+                continue
+            plan.refs.append(ref)
+    for ref in plan.refs:
+        if not ref.roles:
+            ref.add("EXPLICIT CONTINUITY", f"continuity with {ref.key} of this episode, as named by the blueprint",
+                    "owner-assigned in the blueprint")
+    if not plan.thumbnail and plan.rule == "RULE 2" and not plan.refs and not exact and not plan.has_visible_ghost:
+        if 1 in ep.items and 1 not in reg.ghost_frames and ("image", 1) not in plan.exclusions:
+            ref = PlanRef(1, "")
+            ref.add("STYLE BASE", STYLE_USE, "EPISODE_BASE_ANCHOR: no recurring character, ghost or setting detected")
+            plan.refs.append(ref)
+            plan.category = "STYLE"
+        else:
+            plan.notes.append("no recurring character, ghost or setting detected and IMG-01 shows a ghost or is "
+                              "excluded; generated without references (reference-free Rule 2 instruction added)")
+    if exact and not plan.refs:
+        plan.category = "NO REFERENCES"
+        plan.notes.append("intentional reference-free instruction (REF: NONE)")
+    posters = [r.asset for r in plan.refs if r.asset in POSTER_ASSETS]
+    if plan.thumbnail:
+        names = " and ".join(REFERENCE_ASSETS[k] for k in posters)
+        if len(posters) > 1:
+            plan.blocked.append(f"two thumbnail designs requested ({names}); a thumbnail uses exactly one poster")
+        elif prompt_poster and posters and posters[0] != prompt_poster:
+            plan.blocked.append(f"the thumbnail prompt selects {REFERENCE_ASSETS[prompt_poster]} but a REF line names "
+                                f"{names}; a thumbnail uses exactly one poster")
+        # Reported design = the poster actually uploaded.
+        plan.poster = posters[0] if posters else None
+        plan.design = _design_letter(ep, plan.poster) if plan.poster else None
+        explicit_poster = next((r for r in plan.refs if r.asset == plan.poster and r.explicit), None)
+        if explicit_poster is not None and plan.poster != planned_poster:
+            plan.design_reason = "named by the owner's REF directive"
+        elif plan.poster is None and planned_poster is not None:
+            plan.design_reason = "no poster uploaded (exhaustive REF list or exclusion)"
+    return plan
+
+
+def _ident_name(ident):
+    kind, value = ident
+    return f"IMG-{value:02d}" if kind == "image" else REFERENCE_ASSETS.get(value, str(value))
 
 
 def _validate(plan, ep):
     for ref in list(plan.refs):
         if ref.image is None:
             if ref.asset in POSTER_ASSETS and not plan.thumbnail:
-                plan.blocked.append(f"{REFERENCE_ASSETS[ref.asset]} is a thumbnail poster; it may not guide story image IMG-{plan.n:02d}")
+                plan.blocked.append(f"{REFERENCE_ASSETS[ref.asset]} is a thumbnail poster; it may not guide story "
+                                    f"image IMG-{plan.n:02d}")
             continue
         m = ref.image
-        if m == plan.n:
-            plan.blocked.append(f"IMG-{m:02d} cannot reference itself")
-        elif m not in ep.items and m in ep.reuse and ep.reuse[m] in ep.items and ep.reuse[m] != plan.n:
+        if m not in ep.items and m in ep.reuse and ep.reuse[m] in ep.items:
             target = ep.reuse[m]
             plan.notes.append(f"IMG-{m:02d} is REUSE IMG-{target:02d}; using IMG-{target:02d}")
             existing = plan.find(image=target)
-            if existing:
-                for role, use in zip(ref.roles, ref.uses):
+            if existing is not None and existing is not ref:
+                for role, use in ref.pairs:
                     existing.add(role, use)
                 plan.refs.remove(ref)
-            else:
-                ref.image = target
+                if plan.numbered:
+                    plan.blocked.append("the prompt's REFERENCE IMAGE labels repeat one picture through a REUSE "
+                                        "alias; give every label one distinct image")
+                continue
+            ref.image = m = target
+        if m == plan.n:
+            plan.blocked.append(f"IMG-{m:02d} cannot reference itself")
         elif m not in ep.items:
             plan.blocked.append(f"IMG-{m:02d} is not generated in this episode")
+        elif m > plan.n:
+            plan.blocked.append(f"IMG-{m:02d} is generated after IMG-{plan.n:02d} in strict sequential order, so it "
+                                "cannot be a reference")
         elif m in ep.thumbs and not plan.thumbnail:
             plan.blocked.append(f"IMG-{m:02d} is a thumbnail; its typography may not guide story image IMG-{plan.n:02d}")
 
 
-def plan_episode(items, details, cfg):
+def plan_episode(items, details, cfg, episode=None, slug=None):
+    """Deterministic routing for every image, built in strict numeric order (anchors only from earlier images)."""
     ep = EpisodeText(items, details.get("rows", []), details.get("text", ""), cfg)
-    plans = {n: plan_item(ep, n) for n in sorted(items)}
-    # Explicit references may point forward. Reject cycles and propagate blocked dependencies.
-    state: Dict[int, int] = {}
-
-    def visit(n, stack):
-        state[n] = 1
-        for d in plans[n].deps:
-            if d not in plans:
-                continue
-            if state.get(d) == 1:
-                cycle = stack[stack.index(d):] + [d]
-                for k in cycle[:-1]:
-                    if not plans[k].cycle:
-                        plans[k].cycle = cycle
-            elif not state.get(d):
-                visit(d, stack + [d])
-        state[n] = 2
-    for n in plans:
-        if not state.get(n):
-            visit(n, [n])
+    analyze_ghosts(ep, cfg)
+    reg = AnchorRegistry(ep, episode)
+    ep.registry, ep.episode, ep.slug = reg, episode, slug
+    plans = {}
+    primary = ep.approved_ghost or next(iter(ep.ghosts), None)
+    first_after = None
+    if primary is not None:
+        first_after = next((n for n in sorted(items) if n > 1 and n not in ep.thumbs and
+                            reg.sightings[n][primary.key].visible), None)
+    for n in sorted(items):
+        plan = plan_item(ep, n, reg, episode)
+        plan.is_first_ghost = n == first_after
+        plan.sighting = reg.sightings[n].get(primary.key) if primary is not None else None
+        plans[n] = plan
+        reg.record(n, plan)
     return plans, ep
 
 
 def effective_blocks(plans, done):
-    """Reasons each image still to generate cannot run. A saved image satisfies dependencies and breaks cycles."""
+    """Reasons each image still to generate cannot run. A saved image satisfies the images that depend on it."""
     blocks = {n: list(p.blocked) for n, p in plans.items() if n not in done}
-    for n in blocks:
-        cycle = plans[n].cycle
-        if cycle and not any(c in done for c in cycle):
-            blocks[n].append("circular reference dependency " + " -> ".join(f"IMG-{c:02d}" for c in cycle))
     changed = True
     while changed:
         changed = False
@@ -1635,44 +2312,802 @@ def effective_blocks(plans, done):
                     changed = True
     return {n: why for n, why in blocks.items() if why}
 
+# ── V11.19 episode ghost analysis ─────────────────────────────────────
+# The permanent library holds one approved female ghost identity (WO GALI ghost). An episode ghost uses it
+# only when the blueprint names it (WO GALI ghost or an alias) or when the episode ghost is described as a
+# woman (woman, bride, chudail, sari, ...). Male, creature, child or undescribed ghosts are episode-specific:
+# they get their own Folder 2 anchor and never a permanent ghost reference.
+GENERIC_GHOST_RE = re.compile(
+    r"\b(?:ghost(?:ly)?|chudail|churel|chudel|daayan|dayan|bhootni|pishachini|spirit|apparition|phantom|"
+    r"spectre|specter|wraith|revenant)\b", re.I)
+NOT_A_GHOST_RE = re.compile(
+    r"\bghost(?:ly)?\s+(?:stor(?:y|ies)|towns?|lights?|glow|lighting|signs?|hunt\w*|writers?|images?|effects?|"
+    r"trails?|prints?|ships?|nets?)\b|\b(?:like|as)\s+(?:a\s+)?ghost\b|"
+    r"\bghost of (?:a|an)\s+(?:smile|chance|doubt|idea)\b|\bholy (?:ghost|spirit)\b|"
+    r"\bspirits?\s+(?:lamp|level|stove)\b|\bin (?:high|good|low) spirits\b", re.I)
+GHOST_FEMALE_RE = re.compile(
+    r"\b(?:woman|women|lady|ladies|bride|nun|chudail|churel|chudel|daayan|dayan|bhootni|pishachini|witch|female|"
+    r"maiden|widow|wife|mother|grandmother|daughter|sister|queen|princess|sari|saree|lehenga|dupatta|ghunghat|"
+    r"ghoonghat|choli|mangalsutra|bangles?|anklets?|payal|gajra|bridal)\b", re.I)
+GHOST_MALE_RE = re.compile(
+    r"\b(?:man|men|gentleman|male|husband|father|grandfather|uncle|son|brother|king|prince|commander|soldier|"
+    r"monk|priest|sadhu|groom|moustache|mustache|beard|bearded|stubble)\b", re.I)
+GHOST_CREATURE_RE = re.compile(
+    r"\b(?:creature|humanoid|monster|beast|animal|dog|cat|wolf|snake|serpent|spider|insect|skeleton|demon|"
+    r"inhuman|entity|thing)\b", re.I)
+GHOST_CHILD_RE = re.compile(r"\b(?:child|children|kid|kids|toddler|baby|infant|schoolgirl|schoolboy|"
+                            r"(?:[1-9]|1[0-2])[- ]year[- ]old)\b", re.I)
+GHOST_YOUTH_RE = re.compile(r"\b(?:girl|girls|boy|boys)\b", re.I)
+GHOST_ADULT_RE = re.compile(
+    r"\b(?:adult|grown|(?:1[89]|[2-9][0-9])[- ]?(?:year|yr)s?[- ]old|aged (?:1[89]|[2-9][0-9])|"
+    r"of (?:eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|1[89]|[2-9][0-9])\b|"
+    r"in (?:her|his) (?:late teens|twenties|thirties|forties|fifties|sixties|seventies|eighties))", re.I)
+# A gender or child word after a possessive, a preposition or a verb names someone else ("waiting for her
+# groom", "cradling a baby"); after "of" it names the figure itself ("the ghost of the zamindar's daughter").
+GENDER_OBJECT_RE = re.compile(
+    r"(?:\b(?:her|his|their|its|my|your|our|whose)|[\w-]['’]s|\b(?:of|for|by|with|beside|than|at|toward|towards|behind|"
+    r"near|over|into|from|after|to|about|among|amid|between|holding|cradling|carrying|clutching|hugging|nursing|"
+    r"rocking|holds|cradles|carries|clutches|hugs|nurses|rocks|mourning|mourns|calling|calls|misses|chasing|chases|"
+    r"following|follows|haunting|haunts|watching|watches|killing|kills))\s+(?:[\w'’-]+\s+){0,2}$|"
+    r"\b(?:who|whom|that|which)\s+(?:[\w'’-]+\s+){1,2}$", re.I)
+ATTIRE_WORDS = (r"(?:sari|saree|sarees|saris|lehenga|ghagra|odhni|dupatta|chunni|choli|blouse|salwar|kameez|kurta|"
+                r"sherwani|dhoti|lungi|mekhela|chador|nauvari|abaya|burqa|hijab|veil|ghunghat|ghoonghat|shawl|gown|"
+                r"dress|frock|skirt|robe|robes|rags|nightgown|nightdress|uniform|coat|suit|jacket|shirt|clothes|"
+                r"garment|garments|cloth|turban|cap|pallu|bridal\s+\w+)")
+OF_IDENTITY_RE = re.compile(r"\b(?:ghosts?|spirits?|phantom|apparition|soul|wraith|shade|corpse|remains)\s+of\s+"
+                            r"(?:the\s+|a\s+|an\s+)?(?:[\w'’-]+\s+){0,2}$", re.I)
+# Garments and facial hair describe whoever wears them ("a ghost with a red sari"), wherever they stand.
+WORN_RE = re.compile(r"(?:sari|saree|lehenga|dupatta|ghunghat|ghoonghat|choli|mangalsutra|bangles?|anklets?|payal|"
+                     r"gajra|bridal|moustache|mustache|beard|bearded|stubble)", re.I)
+
+
+def _describing(text, rx):
+    """Matches of rx that describe the figure itself rather than a relative, a possession or an object."""
+    out = []
+    for m in rx.finditer(text):
+        before = text[max(0, m.start() - 60):m.start()]
+        if WORN_RE.fullmatch(m[0]) or OF_IDENTITY_RE.search(before) or not GENDER_OBJECT_RE.search(before):
+            out.append(m)
+    return out
+WO_GALI_GHOST_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?[ \t]*WO[ \t_-]*GALI[ \t]+GHOST[ \t]*(?:\*\*)?[ \t]*[:=][ \t]*(?:\*\*)?[ \t]*"
+    r"(?:NONE|OFF|NO|DISABLED?)\b", re.I | re.M)
+GHOST_PART_AFTER_RE = re.compile(
+    r"^(?:['’]s)?\s+(?:[\w-]+\s+){0,3}?(?:hand|hands|fingers?|feet|foot|arms?|nails?|legs?|eyes?|eye|knuckles?|"
+    r"wrists?|palms?|toes?|hem)\b", re.I)
+# "the bride's pale face" (possessive; the "'s" may sit inside the mention match) or "turns to face Riya".
+# "the bride with her face and heels pointing up toward the lane" says where the face points, not that it is seen.
+GHOST_FACE_AFTER_RE = re.compile(r"^(?:['’]s)?\s+(?:[\w-]+\s+){0,2}?face\b", re.I)
+TURN_FACE_RE = re.compile(
+    r"^\s+(?:turns?|turning|turned|spins?|spinning|whirls?|swings?|lifts?|lifting|raises?|raising)\s+(?:a?round\s+)?"
+    r"(?:to\s+face\b|(?:her|his|its)\s+(?:[\w-]+\s+)?face\b(?!\s+away))", re.I)
+GHOST_PART_BEFORE_RE = re.compile(
+    r"\b(?P<part>hand|hands|fingers|finger|fist|feet|foot|arm|arms|nails?|palm|wrist|shadow|reflection|silhouette|"
+    r"sleeve|hem|hair|eye|eyes|toes|legs?|knuckles|shape|outline|blur)\s+of\s+(?:the\s+|a\s+|an\s+)?$", re.I)
+GHOST_FACE_BEFORE_RE = re.compile(r"\b(?:face|head|eyes and face)\s+of\s+(?:the\s+)?$", re.I)
+# "waits, hidden and unseen" is hidden; "watches, unseen by Riya" or "stands, invisible to Riya" is on screen
+# (another character cannot see her), and a comma further back belongs to another clause.
+_HIDDEN_WORDS = r"(?<!half )(?<!partly )(?<!partially )(?:hidden\b(?!\s+face)|hides\b|out of sight|cannot be seen|" \
+                r"can't be seen|not visible)"
+# After a comma only explicit concealment counts: ", unseen" or ", invisible" usually means unseen by the others.
+GHOST_HIDDEN_AFTER_RE = re.compile(
+    r"^\W{0,3}(?:(?:[\w'’-]+\s+){0,3}?(?:is\s+|stays\s+|remains\s+|keeps\s+)?(?:" + _HIDDEN_WORDS + r"|unseen|invisible)|"
+    r"(?:[\w'’-]+\s+){0,3}?[\w'’-]+,\s+" + _HIDDEN_WORDS + r")"
+    r"(?!\s+(?:by|to|from)\s+(?!(?:view|sight|the camera|the viewer|the audience)\b))", re.I)
+# "the chudail's red odhni lies on the floor": a belonging of the ghost, not the ghost. Worn ("the bride's veil
+# sways as she turns") it is a partial sighting; lying, left or hanging somewhere it is no sighting at all.
+GHOST_OBJECT_AFTER_RE = re.compile(
+    r"^(?:['’]s)?\s+(?:[\w-]+\s+){0,3}?(?:odhni|dupatta|chunni|chunari|sari|saree|veil|ghunghat|ghoonghat|shawl|"
+    r"scarf|stole|pallu|bangles?|anklets?|payal|bindi|sindoor|mangalsutra|necklace|earrings?|nath|jewel\w*|"
+    r"slippers?|chappals?|sandals?|shoes?|footprints?|lehenga|ghagra|choli|blouse|clothes|garments?|cloth|"
+    r"hairpin|comb|doll|belongings|trunk|letter|diary|locket|topi)\b", re.I)
+STATIC_OBJECT_RE = re.compile(
+    r"\b(?:lies|lying|lay|lie|left|rests?|resting|abandoned|discarded|folded|dropped|forgotten|sits|sitting|"
+    r"on the (?:floor|ground|bed|table|chair|shelf|step|steps|stairs|road|tracks|seat)|in the corner|caught on|"
+    r"tied to|hangs? (?:on|from) (?:a|the) (?:hook|nail|peg|line|rope|branch|door|railing)|"
+    r"hanging (?:on|from) (?:a|the) (?:hook|nail|peg|line|rope|branch|door|railing))\b", re.I)
+REFLECTION_CUE_RE = re.compile(r"\b(?:mirror|mirrors|reflection|reflections|reflected|reflects|reflecting)\b", re.I)
+REFLECTION_AFTER_RE = re.compile(r"^[^.;]{0,60}\b(?:in|on)\s+the\s+(?:[\w-]+\s+)?(?:mirror|glass|window pane|water surface)\b", re.I)
+GHOST_DISTANT_RE = re.compile(
+    r"\b(?:far|farther|further|distant|distance|small|tiny|background|faint|faintly|blurred|soft[- ]focus|"
+    r"out of focus|three lamps|two lamps|far end)\b", re.I)
+GHOST_BACK_RE = re.compile(
+    r"\b(?:with (?:her|his|its) back (?:to|toward|towards|turned)|(?<!down )(?<!down his )(?:her|his|its) back (?:is )?"
+    r"(?:still )?(?:stays )?(?:to|toward|towards|turned)|back turned|"
+    r"(?:seen|viewed|shown|drawn|shot|framed)\b[^.,;]{0,25}\bfrom (?:just )?behind|"
+    r"from (?:just )?behind (?:the|her|his|its) (?:head|back|shoulders?)|"
+    r"(?:veil|ghunghat|ghoonghat|pallu|dupatta|hair) (?:hiding|covering|hides|covers|conceals|concealing) "
+    r"(?:all of )?(?:her|his|its) face|hair\b[^.;:]{0,40}?\b(?:over|across|in front of) (?:her|his|its) face|"
+    r"face (?:is |stays |remains |kept |still |always |completely |fully |entirely )*(?:hidden|covered|veiled|"
+    r"obscured|concealed)|(?:her|his|its) (?:hidden|veiled|covered|unseen) face|"
+    r"(?:does not|doesn't|never) show (?:her|his|its) face|faceless)\b", re.I)
+BODY_PART_WORD_RE = re.compile(r"\b(?:hip|hips|waist|feet|foot|hand|hands|fingers|hem|legs?|toes|shoulder|knees?|"
+                               r"ankles?|wrists?|nails|heels)\b", re.I)
+DISTANT_TAIL_RE = re.compile(r"\b(?:in the (?:far |deep |soft-focus )?(?:background|distance)|far away|far behind|"
+                             r"far off|at the far end|small and soft)\b", re.I)
+CLOSE_UP_RE = re.compile(r"\b(?:close-?up|closeup|extreme close|macro|fills the frame|fill the frame)\b", re.I)
+FACE_WORD_RE = re.compile(r"\b(?:face|faces|eyes|mouth|teeth|lips|forehead|cheek|cheeks|head)\b", re.I)
+VIS_RANK = {"NONE": -1, "HIDDEN": 0, "SHADOW": 1, "PARTIAL": 2, "REFLECTION": 3, "DISTANT": 4, "BODY": 5, "FACE": 6,
+            "FULL": 7}
+FACE_SEEN = {"FULL", "FACE", "REFLECTION"}
+BODY_SEEN = {"FULL", "BODY"}
+ANCHOR_WORTHY = {"FULL", "FACE", "BODY"}
+
+
+class GhostEntity:
+    """One ghost of an episode and the phrases that name it."""
+
+    def __init__(self, key, label, char=None):
+        self.key, self.label, self.char = key, label, char
+        self.res: List[re.Pattern] = []
+        self.generic = False                  # also named by generic words such as "the ghost"
+        self.windows: List[str] = []
+        self.kind, self.approved, self.reason = "UNKNOWN", False, ""
+
+    def classify(self):
+        found = lambda rx: any(_describing(w, rx) for w in self.windows)
+        adult = any(GHOST_ADULT_RE.search(w) for w in self.windows)
+        female, male = found(GHOST_FEMALE_RE), found(GHOST_MALE_RE)
+        creature, child = found(GHOST_CREATURE_RE), found(GHOST_CHILD_RE)
+        # "girl" or "boy" is a child unless an adult age is given ("a village girl of nineteen").
+        if found(GHOST_YOUTH_RE):
+            if not adult:
+                child = True
+            else:
+                female = female or any(_describing(w, re.compile(r"\bgirls?\b", re.I)) for w in self.windows)
+                male = male or any(_describing(w, re.compile(r"\bboys?\b", re.I)) for w in self.windows)
+        if child:
+            self.kind = "CHILD"
+        elif creature and not female:
+            self.kind = "CREATURE"
+        elif female and not male:
+            self.kind = "FEMALE"
+        elif male and not female:
+            self.kind = "MALE"
+        elif female and male:
+            self.kind = "AMBIGUOUS"
+        return self.kind
+
+
+class Sighting:
+    """How visible one ghost is in one image, decided from the words of its own clauses."""
+
+    def __init__(self, entity, vis="NONE", furious=False, conflict=False, basis="", evidence="", anchor="NONE"):
+        self.entity, self.vis, self.furious, self.conflict = entity, vis, furious, conflict
+        self.basis, self.evidence = basis, evidence
+        self.face_shown = False       # the prompt explicitly shows the face (close-up or described face)
+        # Visibility of the descriptive mentions only ("the stranger, a frail man ..."); a passing reference
+        # such as "where the stranger stands" can show a ghost but never makes an image its anchor.
+        self.anchor = anchor
+
+    @property
+    def visible(self):
+        return self.vis not in ("NONE", "HIDDEN")
+
+
+FILENAME_MASK_RE = re.compile(
+    "|".join(re.escape(name.rsplit(".", 1)[0]) + r"(?:\.(?:png|jpe?g))?" for name in REFERENCE_ASSETS.values()) +
+    r"|\b(?:GHOST|POSTER)_[A-Z0-9_.()]+\b", re.I)
+
+
+def _masked(text):
+    """Registered filenames and registry keys blanked (same length), so 'WO_GALI_GHOST_02_...' is not a ghost."""
+    return FILENAME_MASK_RE.sub(lambda m: " " * len(m[0]), text)
+
+
+def _policy_sentence(ep, n, pos):
+    """A sentence repeated in most prompts is a rule for the whole episode, not something shown in this image."""
+    for a, b, s in ep.sentences[n]:
+        if a <= pos < b:
+            return len(ep.items) >= 4 and ep.sentence_df[" ".join(s.split())] >= 0.75 * len(ep.items)
+    return False
+
+
+def _segment_label(text, m):
+    """A 'Ghost:' segment label. It shows the episode ghost in a thumbnail but describes no ghost by itself."""
+    return bool(re.match(r"\s*:", text[m.end():m.end() + 3]) and
+                re.search(r"(?:^|[.;!?|]\s*)$", text[max(0, m.start() - 4):m.start()]))
+
+
+def _not_a_ghost(text, m):
+    """'ghost story', 'ghost light', 'pale as a ghost' and similar phrases are not ghosts."""
+    start = max(0, m.start() - 20)
+    return any(x.start() <= m.start() - start < x.end() for x in NOT_A_GHOST_RE.finditer(text[start:m.end() + 40]))
+
+
+def _ghost_window(text, m):
+    """The noun phrase of one generic ghost mention: modifiers before it, its head noun and an appositive."""
+    before = re.split(r"[,;:.()]", text[max(0, m.start() - 80):m.start()])[-1]
+    words = re.findall(r"[\w'’-]+", before)[-3:] + [m[0]]
+    after = text[m.end():m.end() + 260]
+    head = re.match(r"\s*([\w'’-]+)", after)
+    if head:
+        words.append(head[1])
+    # Five words, so an age after the noun stays in the window ("the ghost of a village girl of nineteen").
+    of = re.match(r"\s+of\s+(?:the\s+|a\s+|an\s+|his\s+|her\s+|their\s+)?((?:[\w'’-]+\s+){0,4}[\w'’-]+)", after)
+    if of:
+        words += of[1].split()
+    app = re.match(r"(?:\s+[\w'’-]+)?\s*,\s+(an?\s+[^.;:!?]{3,220})", after)
+    if app:
+        words += app[1].split()[:14]
+    # "a ghost in a white sari", "a ghost with a long grey beard": attire names who the ghost is. A place
+    # phrase ("in front of the little boy", "in the doorway") is not attire.
+    attire = re.match(r"(?:\s+[\w'’-]+)?\s+(?:with|wearing|dressed in|clad in|draped in|in(?=\s+(?:a|an|her|his|its|the)"
+                      r"\s+(?:[\w'’-]+\s+){0,3}?" + ATTIRE_WORDS + r"\b))\s+([^.;:!?,]{3,120})", after, re.I)
+    if attire and not app:
+        words += ["with"] + attire[1].split()[:12]
+    return " ".join(words)
+
+
+def analyze_ghosts(ep, cfg):
+    """Episode ghost entities and which one, if any, is the approved WO GALI ghost."""
+    outside = re.sub(r"`[^`]*`", " ", ep.text)
+    ep.wo_gali_disabled = bool(WO_GALI_GHOST_LINE_RE.search(outside))
+    entities: List[GhostEntity] = []
+    used_alias = any(rx.search(_masked(p)) for p in ep.items.values() for rx in ep.alias_res)
+    if used_alias:
+        alias = GhostEntity("wo_gali", "the WO GALI ghost")
+        alias.res = list(ep.alias_res)
+        alias.kind, alias.approved = "ALIAS", not ep.wo_gali_disabled
+        alias.reason = "named as the WO GALI ghost or by a configured alias"
+        entities.append(alias)
+    # "the ghost of the drowned commander" makes that character an episode ghost.
+    for n in sorted(ep.items):
+        for m in re.finditer(r"\bghost of (?P<x>the\s+(?:[\w'’-]+\s+){0,2}[\w'’-]+)", ep.items[n], re.I):
+            for c in ep.characters.values():
+                if c.pattern.match(m["x"]) and not c.main:
+                    c.ghost = True
+    by_char = {}
+    for c in ep.characters.values():
+        if c.ghost and used_alias and any(rx.search(c.label) for rx in ep.alias_res[1:]):
+            continue                     # the alias entity above is this figure
+        if c.ghost:
+            e = GhostEntity(c.key, c.label, c)
+            # Every handle word, in order, with adjectives allowed: "the frail ash-gray stranger" is the
+            # stranger, while "the bride" is not "the red bride".
+            words = c.key.split() if c.kind == "role" else []
+            adj = r"(?:(?!(?:the|and|or|of|a|an|with|to|in|on|at|his|her|its)\b)[\w'’-]+\s+)"
+            e.res = [re.compile(r"\b[Tt]he\s+" + adj + "{0,3}?" + (r"\s+" + adj + "{0,2}?").join(map(re.escape, words)) +
+                                r"(?:['’]s)?(?![\w'’-])") if words else c.pattern]
+            e.windows = list(c.descs) + [c.key]
+            entities.append(e)
+            by_char[c.key] = e
+    generic_windows = []
+    for n in sorted(ep.items):
+        prompt = ep.items[n]
+        for m in GENERIC_GHOST_RE.finditer(prompt):
+            if _policy_sentence(ep, n, m.start()) or _not_a_ghost(prompt, m):
+                continue
+            if any(rx.search(prompt[max(0, m.start() - 40):m.end() + 40]) for rx in ep.alias_res):
+                continue                                   # part of "WO GALI ghost" or an alias
+            if _segment_label(prompt, m):
+                # "Ghost: the red bride ..." names a known ghost; "Ghost: a faceless woman in a white sari ..."
+                # describes the episode ghost in its own words.
+                segment = prompt[m.end():].lstrip(" :")
+                if not any(e.char.pattern.match(segment) for e in by_char.values()):
+                    generic_windows.append(" ".join(re.split(r"[.;]", segment, maxsplit=1)[0].split()[:16]))
+                continue
+            lead = next((s[:m.start() - a] for a, b, s in ep.sentences[n] if a <= m.start() < b), "")
+            owner = None
+            for e in by_char.values():
+                hits = list(e.char.pattern.finditer(lead))
+                if hits and len(lead) - hits[-1].end() < 160:
+                    owner = e                              # "the red bride, a tall emaciated female ghost ..."
+            if owner is None:
+                after = prompt[m.end():m.end() + 80]
+                owner = next((e for e in by_char.values() if re.match(r"\s+of\s+", after) and
+                              e.char.pattern.match(after.split(" of ", 1)[1].lstrip())), None)
+            window = _ghost_window(prompt, m)
+            if owner is not None:
+                owner.windows.append(window)
+            else:
+                generic_windows.append(window)
+    if generic_windows:
+        alias = next((e for e in entities if e.key == "wo_gali"), None)
+        chars = list(by_char.values())
+        probe = GhostEntity("ghost", "the ghost")
+        probe.windows = generic_windows
+        probe.classify()
+        target = None
+        if alias is not None and not chars:
+            target = alias
+        elif len(chars) == 1:
+            single = chars[0]
+            single.classify()
+            clash = {probe.kind, single.kind} == {"FEMALE", "MALE"}
+            target = None if clash else single
+        if target is None:
+            probe.res = [GENERIC_GHOST_RE]
+            probe.generic = True
+            entities.append(probe)
+        else:
+            target.windows += generic_windows
+            target.res.append(GENERIC_GHOST_RE)
+            target.generic = True
+    for e in entities:
+        if e.key != "wo_gali":
+            e.classify()
+    if not ep.wo_gali_disabled and not any(e.approved for e in entities):
+        female = [e for e in entities if e.kind == "FEMALE"]
+        if female:
+            first = min(female, key=lambda e: min([n for n in ep.items if _entity_named(ep, n, e)] or [999]))
+            first.approved = True
+            first.reason = "the episode ghost is described as a woman"
+    for e in entities:
+        if not e.approved:
+            e.reason = ("WO GALI GHOST: NONE in the blueprint" if ep.wo_gali_disabled else
+                        {"MALE": "described as a man", "CREATURE": "described as a creature or inhuman entity",
+                         "CHILD": "described as a child", "AMBIGUOUS": "described with both female and male words",
+                         "UNKNOWN": "no female description"}.get(e.kind, e.kind.lower()))
+    ep.ghosts = entities
+    ep.approved_ghost = next((e for e in entities if e.approved), None)
+    return entities
+
+
+def _entity_mentions(ep, n, entity):
+    """Visible-candidate mentions of one ghost in one prompt (policy lines, negations and memories removed)."""
+    prompt, found = _masked(ep.items[n]), []
+    for rx in entity.res:
+        for m in rx.finditer(prompt):
+            if _policy_sentence(ep, n, m.start()) or _negated(prompt, m.start(), m.end()):
+                continue
+            if rx is GENERIC_GHOST_RE:
+                if _not_a_ghost(prompt, m) or any(rx2.search(prompt[max(0, m.start() - 40):m.end() + 40])
+                                                  for rx2 in ep.alias_res if entity.key != "wo_gali"):
+                    continue
+                # A generic word inside a named ghost's description ("the red bride, a tall female ghost in ...")
+                # is part of that mention, whichever ghost it is.
+                start = next((x for x, y, _ in ep.sentences[n] if x <= m.start() < y), 0)
+                lead = prompt[max(start, m.start() - 160):m.start()]
+                if any(e.char is not None and e.char.pattern.search(lead) for e in ep.ghosts):
+                    continue
+            if entity.char is not None and OWNER_OF_RE.search(prompt[max(0, m.start() - 40):m.start()]):
+                continue
+            found.append(m)
+    found.sort(key=lambda m: m.start())
+    unique, last = [], -1
+    for m in found:
+        if m.start() < last:
+            continue
+        # "the ghost woman, an adult female ghost with ..." names one ghost once: a generic word inside the
+        # description of a mention already kept in this sentence is not a second sighting.
+        start = next((x for x, y, _ in ep.sentences[n] if x <= m.start() < y), 0)
+        if unique and GENERIC_GHOST_RE.fullmatch(m[0]) and unique[-1].start() >= start and \
+                m.start() - unique[-1].end() < 160:
+            continue
+        unique.append(m)
+        last = m.end()
+    return unique
+
+
+def _entity_named(ep, n, entity):
+    return bool(_entity_mentions(ep, n, entity))
+
+
+DESCRIPTIVE_AFTER_RE = re.compile(
+    r"^(?:\s+[\w'’-]+)?\s*(?:,\s+(?:an?|the same)\s|(?:\s+|,\s*)(?:with|in|wearing|dressed in|clad in)\s+(?:[\w'’-]+[ ,]+){4,})",
+    re.I)
+
+
+POSITIONAL_LEAD_RE = re.compile(r"\b(?:where|toward|towards|at|to|into|from|of)\s+(?:the\s+)?$", re.I)
+
+
+def _descriptive(prompt, m):
+    """The mention carries its own description: an appositive or a with/in/wearing phrase of five or more words."""
+    return bool(DESCRIPTIVE_AFTER_RE.match(prompt[m.end():m.end() + 200]))
+
+
+def _prominent(ep, n, m, level):
+    """A mention that can make an image the ghost's anchor: it describes the ghost, frames its face, or is the
+    subject of a sentence written only for this image (not a repeated layout line such as 'where X stands')."""
+    prompt = ep.items[n]
+    if level == "FACE" or _descriptive(prompt, m):
+        return True
+    a, b, sentence = next(((a, b, s) for a, b, s in ep.sentences[n] if a <= m.start() < b), (0, 0, ""))
+    unique = ep.sentence_df[" ".join(sentence.split())] <= 1
+    if level in ("PARTIAL", "SHADOW", "REFLECTION"):
+        return unique              # "the pale hand of the ghost grips ..." is the subject of its own shot
+    return unique and not POSITIONAL_LEAD_RE.search(prompt[max(a, m.start() - 25):m.start()])
+
+
+def _mention_visibility(ep, n, m, res):
+    """(level, face hidden, face shown) for one mention, read from its own clause and the words just before it."""
+    prompt = ep.items[n]
+    a, b, sentence = next(((a, b, s) for a, b, s in ep.sentences[n] if a <= m.start() < b), (0, len(prompt), prompt))
+    lead, tail = prompt[a:m.start()], prompt[m.end():b]
+    clause_lead = re.split(r";|\b(?:while|whereas|but|as|when)\b", lead)[-1]
+    own = _ghost_clauses(ep, prompt[m.start():b], res) or tail
+    hidden_face = bool(GHOST_BACK_RE.search(own) or GHOST_BACK_RE.search(clause_lead[-120:]))
+    possessive = m[0][-2:] in ("'s", "’s") or tail[:2] in ("'s", "’s")
+    face = bool(GHOST_FACE_BEFORE_RE.search(lead[-30:]) or (possessive and GHOST_FACE_AFTER_RE.match(tail)) or
+                re.match(r"\s+face\b", tail) or TURN_FACE_RE.match(tail))          # "a gaunt ghost face"
+    if GHOST_HIDDEN_AFTER_RE.match(tail) and not GHOST_BACK_RE.search(tail[:60]):
+        return "HIDDEN", hidden_face, False
+    obj = GHOST_OBJECT_AFTER_RE.match(tail) if possessive else None
+    if obj and not GHOST_PART_AFTER_RE.match(tail) and not GHOST_FACE_AFTER_RE.match(tail):
+        rest = re.split(r"[;,]|\b(?:while|whereas|but|as|when|and)\b", tail[obj.end():])[0]
+        if STATIC_OBJECT_RE.search(rest):
+            return "NONE", hidden_face, False      # a belonging left somewhere; a worn one reads as a mention
+    part = GHOST_PART_BEFORE_RE.search(lead[-40:])
+    if part:
+        word = part["part"].lower()
+        level = ("SHADOW" if word in ("shadow", "silhouette", "shape", "outline", "blur") else
+                 "REFLECTION" if word == "reflection" else "PARTIAL")
+        return level, hidden_face, False
+    if GHOST_PART_AFTER_RE.match(tail) and not GHOST_FACE_AFTER_RE.match(tail):
+        return "PARTIAL", hidden_face, False
+    if REFLECTION_CUE_RE.search(lead) or REFLECTION_AFTER_RE.match(tail):
+        return "REFLECTION", hidden_face, face
+    near = clause_lead[-90:] + " " + tail[:90]
+    if CLOSE_UP_RE.search(sentence):
+        if BODY_PART_WORD_RE.search(near) and not face:
+            return "PARTIAL", hidden_face, False
+        if not hidden_face and (face or FACE_WORD_RE.search(own[:160])):
+            return "FACE", False, True
+    if face and not hidden_face:
+        return "FACE", False, True
+    if GHOST_DISTANT_RE.search(clause_lead[-110:]) or re.match(r"\s*,?\s*(?:small|tiny|far)\b", tail) or \
+            DISTANT_TAIL_RE.search(own[:140]):
+        return "DISTANT", hidden_face, False
+    if hidden_face:
+        return "BODY", True, False
+    return "FULL", False, False
+
+
+def ghost_sighting(ep, n, entity):
+    """One ghost in one image: visibility (FULL, FACE, BODY, DISTANT, REFLECTION, PARTIAL, SHADOW, HIDDEN, NONE)
+    and, when its face is seen, whether its own clauses describe a furious or a calm face."""
+    mentions = _entity_mentions(ep, n, entity)
+    if not mentions:
+        return Sighting(entity)
+    found = [_mention_visibility(ep, n, m, entity.res) for m in mentions]
+    levels = [level for level, _, _ in found]
+    vis = max(levels, key=lambda v: VIS_RANK[v])
+    described = [level for (level, _, _), m in zip(found, mentions) if _prominent(ep, n, m, level)]
+    anchor = max(described, key=lambda v: VIS_RANK[v]) if described else "NONE"
+    # The ghost's own text: sentences with a mention, the pronoun sentence right after each and, when she is
+    # the only woman in the frame, every later sentence that opens with "she" or "her".
+    sents = ep.sentences[n]
+    hit = [i for i, (a, b, _) in enumerate(sents) if any(a <= m.start() < b for m in mentions)]
+    sole = _only_woman(ep, n, entity, mentions)
+    chunks, seen_chunks = [], []
+    for i in hit:
+        parts, sure = [sents[i][2]], [sents[i][2]]
+        for j in range(i + 1, len(sents)):
+            if j in hit:
+                break
+            if PRONOUN_HEAD_RE.match(sents[j][2]) and j == i + 1 or sole and SHE_HEAD_RE.match(sents[j][2]):
+                parts.append(sents[j][2])
+                if sole:
+                    sure.append(sents[j][2])
+            elif not sole:
+                break
+        chunks.append(" ".join(parts))
+        seen_chunks.append(" ".join(sure))
+    if entity.approved:
+        for label, segment in ep.labeled(n):
+            if re.fullmatch(r"ghost", label, re.I):
+                chunks.append(segment)
+                seen_chunks.append(segment)
+    gtext = " ".join(_ghost_clauses(ep, chunk, entity.res, resume=sole) for chunk in chunks)
+    # Visibility only from text that certainly describes her: her own sentences, and later "she" sentences only
+    # when she is the only woman in the frame ("She presses her back to the wall" may be someone else).
+    vtext = " ".join(_ghost_clauses(ep, chunk, entity.res, resume=sole) for chunk in seen_chunks)
+    # The later cue wins: "her back to Ravi at first, then turns to face him" shows the face.
+    back_at = max((m.end() for m in GHOST_BACK_RE.finditer(vtext)), default=-1)
+    face_at = max((m.end() for m in FACE_DESC_RE.finditer(vtext)), default=-1)
+    back = back_at > face_at
+    face_shown = "FACE" in levels or any(f for _, _, f in found) or face_at > back_at
+    face_hidden = (any(h for _, h, _ in found) or back) and not face_shown
+    if "FACE" in levels and "BODY" in levels or vis == "BODY" and face_shown:
+        vis = "FULL"            # a back view, then the face ("... then turns to face him")
+    elif vis == "FULL" and face_hidden:
+        vis = "BODY"            # another sentence says the face stays hidden in this image
+    if anchor == "FULL" and face_hidden:
+        anchor = "BODY"
+    elif anchor == "BODY" and face_shown:
+        anchor = "FULL"
+    furious_face, calm_face = _cue(FURIOUS_FACE_RE, gtext), _cue(CALM_FACE_RE, gtext)
+    if furious_face or calm_face:
+        furious, basis = furious_face and not calm_face, ("face described as furious" if furious_face else
+                                                          "face described as calm")
+    else:
+        furious = _loud_attack(gtext)
+        basis = ("attack action" if furious else "silent attack: no furious face cue" if _cue(ATTACK_RE, gtext)
+                 else "no attack or fury cue")
+    evidence = f"{entity.label}: {vis.lower()} ({', '.join(sorted(set(levels)))})"
+    s = Sighting(entity, vis, furious, calm_face and furious_face, basis, evidence, anchor)
+    s.face_shown = face_shown and vis in FACE_SEEN
+    return s
+
+
+def _loud_attack(text):
+    """An attack verb that is not negated and not qualified as silent in its own clause ('lunges silently')."""
+    for m in ATTACK_RE.finditer(text):
+        if CUE_NEGATION_RE.search(text[max(0, m.start() - 25):m.start()]):
+            continue
+        start = max(text.rfind(".", 0, m.start()), text.rfind(";", 0, m.start())) + 1
+        ends = [i for i in (text.find(".", m.end()), text.find(";", m.end())) if i >= 0]
+        clause = text[max(start, m.start() - 30):min(ends + [len(text)])][:m.end() - max(start, m.start() - 30) + 40]
+        if not QUIET_RE.search(clause):
+            return True
+    return False
+
+
+NOT_A_NAME = set("""The She He Her His It Its They Their A An Keep Make Use Show Draw Render Let Place Put Add Avoid
+Two Three Four Five Both Each Every This That These Those Some Any No All Only Locked Flat Smooth Light Style""".split())
+UNLEARNED_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})\s+(?:[a-z]+s|is|was|has)\b")
+
+
+def _only_woman(ep, n, entity, mentions):
+    """'she' and 'her' in frame n can only mean this female ghost: no other woman, no character of unknown
+    gender and no unlearned name appears anywhere in the frame outside the ghost's own handle and description."""
+    if not (entity.approved or entity.kind == "FEMALE"):
+        return False
+    for c in ep.characters.values():
+        if c.ghost or not ep.mentions(n, c):
+            continue
+        if not c.descs or any(FEMALE_PERSON_RE.search(d) for d in c.descs) or \
+                not any(GHOST_MALE_RE.search(d) for d in c.descs):
+            return False                      # a woman, or a character of unknown gender, is in the frame
+    text = _masked(ep.items[n])
+    for m in sorted(mentions, key=lambda m: -m.start()):
+        own = re.match(r"(?:['’]s)?(?:\s+[\w'’-]+)?(?:\s*,\s+(?:an?|the same)\s+[^,;.:]*)?", text[m.end():])
+        text = text[:m.start()] + " " * (m.end() - m.start() + own.end()) + text[m.end() + own.end():]
+    if FEMALE_PERSON_RE.search(text):
+        return False                          # another woman ("right beside an old woman", "the old nani")
+    known = {w for c in ep.characters.values() for w in c.key.split()}
+    for m in UNLEARNED_NAME_RE.finditer(text):
+        if m[1] not in NAME_STOP and m[1] not in NOT_A_NAME and m[1] not in known:
+            return False                      # "Meera enters with a lamp": a person of unknown gender
+    return True
+
+CHARACTER_CONTINUITY = ("CHARACTER CONTINUITY: Preserve the established identities of all required characters. "
+                        "Do not transfer facial characteristics between them.")
+RULE2_INSTRUCTION = ("Preserve the established character identities, approved clothing, spatial continuity and flat 2D "
+                     "dark horror webtoon style from the attached references. Follow the exact current scene. Do not "
+                     "introduce any ghost or supernatural character absent from the current prompt.")
+REGIONAL_LOCK = ("REGIONAL APPEARANCE LOCK: The permanent WO GALI ghost references control only the ghost's face, "
+                 "facial anatomy, eyes, skin, body proportions, silhouette and hair length. The current prompt alone "
+                 "decides her clothing, garment color, cultural styling and hairstyle; never replace them with the "
+                 "black garment of the permanent references.")
+RULE4_INSTRUCTION = ("Preserve the exact established episode ghost identity, regional attire, hairstyle and physical "
+                     "continuity from the generated episode ghost anchor. Follow the current scene's required "
+                     "expression, pose and action. Any additional permanent ghost reference controls only its "
+                     "explicitly assigned facial expression or physical feature. Never replace the established "
+                     "episode costume.")
+EPISODE_GHOST_INSTRUCTION = ("Preserve the exact established appearance of this episode's ghost from its episode "
+                             "reference. Follow the current scene's required expression, pose and action.")
+POSTER_ISOLATION = ("Use the attached reference poster exclusively for its approved composition, framing, lighting, "
+                    "scale contrast and visual hierarchy. Ignore its original movie titles, credits, release dates, "
+                    "studio logos, watermarks and unrelated typography.")
+POSTER_TEXT = "Render all text explicitly requested by the current WO GALI thumbnail prompt exactly as supplied."
+POSTER_NO_TEXT = "The current WO GALI thumbnail prompt asks for no text, so render none."
+THUMBNAIL_ONE_SHOT = ("THUMBNAIL ONE-SHOT: Render the complete finished thumbnail in this single image, including every "
+                      "element and all text the prompt requests.")
+CURRENT_SCENE = ("CURRENT SCENE PRIORITY: Follow the exact new scene, action, perspective, camera angle, lighting and "
+                 "expression. Do not copy previous poses, unrelated objects or old camera compositions.")
+CURRENT_SCENE_SAME_FRAMING = ("CURRENT SCENE PRIORITY: Follow the exact new scene, action, perspective, camera angle, "
+                              "lighting and expression. Do not copy previous poses or unrelated objects; repeat a "
+                              "framing only where the prompt asks for it.")
+CHARACTER_CODES = {"PROTAGONIST_IDENTITY", "SUPPORTING_CHARACTER_IDENTITY", "CHARACTER_IDENTITY",
+                   "EPISODE_GHOST_IDENTITY", "EPISODE_GHOST_WARDROBE", "OWNER_ASSIGNED", "PREVIOUS_SCENE_CONTINUITY"}
+
+
+def _join_uses(uses):
+    return uses[0] if len(uses) == 1 else "; ".join(uses[:-1]) + "; and " + uses[-1]
+
 
 def reference_prefix(plan, prompt):
+    """One line, numbered exactly in upload order. Only uploaded references are described."""
     refs, k = plan.refs, len(plan.refs)
     parts = [f"STRICT REFERENCE PRIORITY: {k} reference image{'s are' if k > 1 else ' is'} attached in this exact order."]
-    if plan.numbered:
-        parts.append(f"They are numbered exactly as REFERENCE IMAGE 1 to {k} in the original prompt below."
-                     if k > 1 else "It is REFERENCE IMAGE 1 in the original prompt below.")
-    else:
-        for i, ref in enumerate(refs, 1):
-            uses = ref.uses or [f"continuity with {ref.key}"]
-            text = uses[0] if len(uses) == 1 else "; ".join(uses[:-1]) + "; and " + uses[-1]
-            parts.append(f"REFERENCE IMAGE {i}: use exclusively for {text}.")
-    roles = " ".join(r for ref in refs for r in ref.roles)
-    if "IDENTITY LOCK" not in prompt and re.search(r"CHARACTER|GHOST|CONTINUITY|EXPLICIT", roles):
-        parts.append("IDENTITY LOCK: Preserve the exact established identity of every required character. "
-                     "Never exchange facial characteristics between characters.")
-    if any(ref.asset in GHOST_ASSETS for ref in refs):
-        parts.append("GHOST LOCK: The WO GALI ghost must match its permanent ghost reference images exactly.")
+    start = 1
+    if plan.numbered and plan.label_count:
+        count = plan.label_count
+        parts.append(f"REFERENCE IMAGE 1 to {count} are numbered exactly as in the original prompt below."
+                     if count > 1 else "REFERENCE IMAGE 1 is numbered exactly as in the original prompt below.")
+        start = count + 1
+    for i, ref in enumerate(refs[start - 1:], start):
+        uses = ref.uses or [f"continuity with {ref.key}"]
+        parts.append(f"REFERENCE IMAGE {i}: Use exclusively for {_join_uses(uses)}.")
+    codes = {role_code(role) for ref in refs for role in ref.roles}
+    if codes & CHARACTER_CODES and "CHARACTER CONTINUITY" not in prompt:
+        parts.append(CHARACTER_CONTINUITY)
+    if plan.rule == "RULE 2" and not plan.thumbnail:
+        parts.append(RULE2_INSTRUCTION)
+    if any(ref.asset in GHOST_ASSETS for ref in refs) and plan.rule in ("RULE 3", "RULE 5") or \
+            (plan.rule == "RULE 4" and any(ref.asset == "ghost_full_body" for ref in refs)):
+        parts.append(REGIONAL_LOCK)
+    if plan.rule == "RULE 4" or (plan.thumbnail and "EPISODE_GHOST_IDENTITY" in codes and
+                                 plan.sighting is not None and plan.sighting.entity.approved):
+        parts.append(RULE4_INSTRUCTION)
+    elif "EPISODE_GHOST_IDENTITY" in codes:
+        parts.append(EPISODE_GHOST_INSTRUCTION)
     if any(ref.asset in POSTER_ASSETS for ref in refs):
-        parts.append("POSTER ISOLATION: Take only composition, framing, scale contrast and lighting from the poster "
-                     "reference. Never copy its faces, characters, title, text, logos or watermarks. All lettering, "
-                     "banner, colors and placement come only from the prompt below.")
+        parts.append(POSTER_ISOLATION + " " + (POSTER_NO_TEXT if plan.text_mode == "TEXT_FREE" else POSTER_TEXT))
+    if plan.thumbnail and plan.text_mode != "TEXT_FREE":
+        parts.append(THUMBNAIL_ONE_SHOT)
     if "CURRENT SCENE PRIORITY" not in prompt:
-        parts.append("CURRENT SCENE PRIORITY: Draw the exact new verbatim scene with its requested action, expression, "
-                     "camera angle, framing and lighting. Do not copy old poses, old camera compositions or unrelated "
-                     "background elements, and do not add characters or objects the scene does not describe.")
+        parts.append(CURRENT_SCENE_SAME_FRAMING if SAME_FRAMING_RE.search(prompt) else CURRENT_SCENE)
     parts.append("ORIGINAL VERBATIM IMAGE PROMPT:")
     return " ".join(parts) + " "
 
 
+def output_rule(count):
+    guide = ("The attachment is a reference for this single output." if count == 1 else
+             "Multiple attachments are references for this single output.")
+    return ("STRICT OUTPUT RULE: Generate only ONE finished image according to the original approved output "
+            f"specifications. {guide} No second variation, no comparison, no split-panel and no collage.")
+
+
+RULE2_NO_REFS = ("Follow the exact current scene. Do not introduce any ghost or supernatural character absent from "
+                 "the current prompt.")
+
+
+def injected_prefix(plan, prompt):
+    """The exact text placed before the verbatim prompt ('' when nothing is added). A ghost-free story frame
+    without references still gets the Rule 2 ghost prohibition: its chat may already contain ghost images."""
+    if plan is None:
+        return ""
+    if plan.refs:
+        return reference_prefix(plan, prompt)
+    if plan.n != 1 and plan.rule == "RULE 2" and not plan.thumbnail and not plan.has_visible_ghost:
+        return RULE2_NO_REFS + " ORIGINAL VERBATIM IMAGE PROMPT: "
+    return ""
+
+
 def message(n, prompt, plan=None):
+    """Zero references: the verbatim prompt plus RULE, as before (a ghost-free story frame after IMG-01 is
+    preceded by the reference-free Rule 2 line). Otherwise prefix + verbatim prompt + single-output rule."""
     if plan is None or not plan.refs:
-        return prompt + " " + RULE
-    k = len(plan.refs)
-    guide = "The attached reference image is" if k == 1 else f"The {k} attached reference images are"
-    rule = (f"STRICT OUTPUT RULE: Generate ONLY ONE single finished vertical 9:16 image (1 image total). {guide} "
-            "visual guidance for this single output. No second variation, no comparison, no split-panel and no collage.")
-    return reference_prefix(plan, prompt) + prompt + " " + rule
+        return injected_prefix(plan, prompt) + prompt + " " + RULE
+    return reference_prefix(plan, prompt) + prompt + " " + output_rule(len(plan.refs))
+
+
+# ── V11.19 routing record (JSON schema) and pre-run manifest ─────────────
+ROUTING_SCHEMA = """Routing record, one JSON object per image (dry run: --routing-json; live: _wg_routing_state.json):
+  episode               int    episode number
+  image_id              str    "IMG-09"
+  category              str    BASE | NORMAL | SUPPORT | CHARACTER | ENVIRONMENT | STYLE | NO REFERENCES |
+                               FIRST GHOST | GHOST ESTABLISH | GHOST | ATTACK (+ " (PARTIAL|SHADOW|REFLECTION|DISTANT)") |
+                               EPISODE GHOST (FIRST) | EPISODE GHOST | THUMBNAIL
+  rule                  int|str 1-5, or "3-E"/"4-E" for an episode-specific ghost (no permanent ghost references)
+  has_visible_ghost     bool
+  is_first_ghost        bool   first frame after IMG-01 that shows the episode's ghost
+  is_furious_attack     bool   furious face or attack: GHOST_02 controls the expression
+  is_thumbnail          bool
+  thumbnail_design      str|null  "A" | "B" | "C": the design of the poster actually uploaded, else null
+  thumbnail_text_mode   str    "AS_PROMPTED" | "TEXT_FREE" | "N/A"
+  folder_1_files        [str]  permanent library files actually uploaded (the resolved PNG/JPG/JPEG variant)
+  folder_2_files        [str]  current-episode files actually uploaded
+  ordered_references    [obj]  {order, source FOLDER_1|FOLDER_2, image|asset, file, role, roles}
+  total_uploads         int
+  expected_output_count int    always 1
+  dependencies          [str]  earlier images this one needs
+  status                str    READY | PENDING | COMPLETED | BLOCKED
+  blocked               [str]  reasons, when BLOCKED
+  notes                 [str]
+  injected_prefix       str    the exact instruction text placed before the verbatim prompt
+Roles: PROTAGONIST_IDENTITY, SUPPORTING_CHARACTER_IDENTITY, CHARACTER_IDENTITY, EPISODE_GHOST_IDENTITY,
+EPISODE_GHOST_WARDROBE, PARTIAL_GHOST_REFERENCE, CANONICAL_GHOST_IDENTITY, FURIOUS_ANATOMY_REFERENCE,
+ATTACK_EXPRESSION_ONLY, GHOST_BODY_PROPORTIONS, ENVIRONMENT_CONTINUITY, PREVIOUS_SCENE_CONTINUITY,
+EPISODE_STYLE_BASE, THUMBNAIL_COMPOSITION, OWNER_ASSIGNED."""
+FOLDER1_SHORT = {"ghost_silent": "G01", "ghost_furious": "G02", "ghost_full_body": "G03",
+                 "poster_98": "DESIGN A", "poster_95": "DESIGN B", "poster_download_1": "DESIGN C"}
+
+
+def episode_file(ep, m):
+    stem = ep.slug or "EP"
+    return f"IMG_{m:02d}_{stem}.png"
+
+
+def asset_file(key, statuses=None):
+    status = (statuses or {}).get(key)
+    return status.name if status is not None and status.ok else REFERENCE_ASSETS[key]
+
+
+def plan_status(plan, done, blocks, statuses=None):
+    """(status, missing permanent assets) for the manifest."""
+    if plan.n in done:
+        return "COMPLETED", []
+    missing = [f"{asset_file(k, statuses)}: {statuses[k].reason}" for k in plan.assets
+               if statuses is not None and k in statuses and not statuses[k].ok]
+    if plan.n in blocks or missing:
+        return "BLOCKED", missing
+    if all(d in done for d in plan.deps):
+        return "READY", []
+    return "PENDING", []
+
+
+def routing_record(plan, ep, prompt, status="PENDING", statuses=None):
+    rule = plan.rule.replace("RULE ", "")
+    refs = []
+    for i, ref in enumerate(plan.refs, 1):
+        row = {"order": i, "source": "FOLDER_2" if ref.image is not None else "FOLDER_1"}
+        if ref.image is not None:
+            row.update(image=f"IMG-{ref.image:02d}", file=episode_file(ep, ref.image))
+        else:
+            row.update(asset=ref.asset, file=asset_file(ref.asset, statuses))
+        codes = list(dict.fromkeys(role_code(r) for r in ref.roles))
+        row.update(role=codes[0] if codes else "OWNER_ASSIGNED", roles=codes)
+        refs.append(row)
+    prefix = injected_prefix(plan, prompt).strip()
+    return {
+        "episode": ep.episode, "image_id": f"IMG-{plan.n:02d}", "category": plan.category,
+        "rule": int(rule) if rule.isdigit() else rule, "has_visible_ghost": plan.has_visible_ghost,
+        "is_first_ghost": plan.is_first_ghost, "is_furious_attack": bool(plan.furious),
+        "is_thumbnail": plan.thumbnail, "thumbnail_design": plan.design,
+        "thumbnail_text_mode": plan.text_mode,
+        "folder_1_files": [asset_file(r.asset, statuses) for r in plan.refs if r.asset],
+        "folder_2_files": [episode_file(ep, r.image) for r in plan.refs if r.image is not None],
+        "ordered_references": refs, "total_uploads": len(plan.refs), "expected_output_count": 1,
+        "dependencies": [f"IMG-{d:02d}" for d in plan.deps], "status": status,
+        "blocked": list(plan.blocked), "notes": list(plan.notes), "injected_prefix": prefix,
+    }
+
+
+def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout=""):
+    """The readable pre-run routing table plus aliases, anchors and summary."""
+    head = ("IMAGE ID", "SCENE CATEGORY", "FOLDER 1 FILES", "FOLDER 2 FILES", "TOTAL UPLOADS", "RULE TRIGGERED",
+            "THUMBNAIL TEXT MODE", "STATUS")
+    rows, missing_all, used_f1, f2_count = [], [], [], 0
+    for n, plan in sorted(plans.items()):
+        status, missing = plan_status(plan, done, blocks, statuses)
+        missing_all += [f"IMG-{n:02d}: {m}" for m in missing]
+        f1 = [FOLDER1_SHORT[r.asset] for r in plan.refs if r.asset]
+        used_f1 += [r.asset for r in plan.refs if r.asset]
+        f2 = [f"IMG-{r.image:02d}" for r in plan.refs if r.image is not None]
+        f2_count += len(f2)
+        rows.append((f"IMG-{n:02d}", plan.category, ",".join(f1) or "NONE", ",".join(f2) or "NONE",
+                     str(len(plan.refs)), plan.rule, plan.text_mode.replace("_", "-"), status))
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(head)]
+    line = lambda cells: " | ".join(c.ljust(widths[i]) for i, c in enumerate(cells)).rstrip()
+    out = [line(head), "-+-".join("-" * w for w in widths)] + [line(r) for r in rows]
+    out.append("Folder 1 aliases: " + " | ".join(f"{FOLDER1_SHORT[k]} = {asset_file(k, statuses)}"
+                                                for k in REFERENCE_ASSETS))
+    used_f2 = sorted({r.image for p in plans.values() for r in p.refs if r.image is not None})
+    if used_f2:
+        out.append("Folder 2 files: " + " | ".join(f"IMG-{m:02d} = {episode_file(ep, m)}" for m in used_f2))
+    reg = ep.registry
+    anchors = []
+    if reg.protagonist is not None and reg.canonical(reg.protagonist):
+        anchors.append(f"IMG-P1 = IMG-{reg.canonical(reg.protagonist):02d} ({reg.protagonist.label})")
+    for i, c in enumerate(reg.supporting, 1):
+        anchors.append(f"IMG-S{i} = IMG-{reg.canonical(c):02d} ({c.label})")
+    for e in ep.ghosts:
+        st = reg.ghost[e.key]
+        kind = "approved WO GALI ghost" if e.approved else f"episode-specific ghost: {e.reason}"
+        ident = st.identity
+        bits = [f"G1 {('IMG-%02d' % ident) if ident else 'not established'}"]
+        if ident == 1:
+            bits.append("provisional: IMG-01 was generated without references")
+        if st.g1 and st.g1 != ident:
+            bits.append(f"IMG-{st.g1:02d}{' (provisional)' if st.g1 == 1 else ''} until IMG-{ident:02d} "
+                        "established the face")
+        if 1 in st.partials and not e.approved:
+            bits.append("IMG-01 is a provisional partial reference (generated without references)")
+        if st.first:
+            bits.append(f"first appearance IMG-{st.first:02d}")
+        if st.costume and st.costume != ident:
+            bits.append(f"costume IMG-{st.costume:02d}")
+        anchors.append(f"{e.label} ({kind}): " + ", ".join(bits))
+    if anchors:
+        out.append("Anchors: " + " | ".join(anchors))
+    designs = [f"IMG-{n:02d} Design {p.design} = {asset_file(p.poster, statuses)} ({p.design_reason})"
+               for n, p in sorted(plans.items()) if p.thumbnail and p.poster]
+    ready = sum(1 for k in REFERENCE_ASSETS if statuses is not None and statuses[k].ok)
+    conflicts = [f"IMG-{n:02d}: {why}" for n, whys in sorted(blocks.items()) for why in whys]
+    conflicts += [f"IMG-{n:02d}: {note}" for n, p in sorted(plans.items()) for note in p.notes
+                  if note.startswith(("IMG-01 reference instruction", "exhaustive", "Design"))]
+    out.append(f"Summary: {len(plans)} image items | permanent references "
+               f"{ready if statuses is not None else '?'}/6 READY | planned episode references {f2_count} | "
+               f"thumbnail design {'; '.join(designs) or 'none'} | total planned attachments "
+               f"{sum(len(p.refs) for p in plans.values())} | missing references: "
+               f"{'; '.join(missing_all) or 'none'} | unresolved routing conflicts: {'; '.join(conflicts) or 'none'}")
+    if folder is not None:
+        out.insert(0, f"Folder 2 (current episode images): {folder} ({layout} layout)")
+    return out
 
 
 def fingerprint(path):
@@ -1795,21 +3230,101 @@ def valid(path):
         return False
 
 
+IMAGE_SUBDIR = "images"
+ROUTING_STATE_FILE = "_wg_routing_state.json"
+
+
+def episode_stem(folder):
+    """EP_NN_Slug for an image folder in either layout: EP_NN_Slug_IMAGES or EP_NN_Slug/images."""
+    name = folder.name
+    if name.casefold() == IMAGE_SUBDIR:
+        return folder.parent.name
+    return name[:-len("_IMAGES")] if name.casefold().endswith("_images") else name
+
+
 def output(folder, n):
-    story_slug = folder.name.removesuffix("_IMAGES")
-    return folder / f"IMG_{n:02d}_{story_slug}.png"
+    return folder / f"IMG_{n:02d}_{episode_stem(folder)}.png"
+
+
+def _entry(parent, name):
+    """parent/name if it exists; on a case-sensitive filesystem also an entry that differs only in case."""
+    path = parent / name
+    if path.exists() or path.is_symlink():
+        return path
+    try:
+        return next((e for e in parent.iterdir() if e.name.casefold() == name.casefold()), None)
+    except OSError:
+        return None
+
+
+def _episode_pngs(folder):
+    try:
+        return sorted(f.name for f in folder.iterdir()
+                      if f.is_file() and f.suffix.lower() == ".png" and re.match(r"IMG_[0-9]{2,}_", f.name, re.I))
+    except OSError:
+        return []
+
+
+def resolve_episode_dir(base, path):
+    """Folder 2 for one story, computed without creating anything: (folder, layout, notes, problem).
+    An existing EP_NN_Slug_IMAGES folder (legacy layout) is resumed in place. A new episode uses
+    EP_NN_Slug/images. Exactly one location is authoritative; production images in both is a conflict."""
+    slug = build_ep_slug(path.stem)
+    legacy = _entry(base, slug + "_IMAGES")
+    parent = _entry(base, slug)
+    modern = _entry(parent, IMAGE_SUBDIR) if parent is not None and parent.is_dir() else None
+    notes, problem = [], ""
+    found = [(f, layout) for f, layout in ((legacy, "legacy"), (modern, "episode")) if f is not None]
+    for f, _ in found + ([(parent, "episode")] if parent is not None else []):
+        if f.is_symlink() or f.is_junction() or not f.is_dir():
+            problem = f"Refusing redirected or non-directory episode location {f}"
+    filled = [(f, layout) for f, layout in found if _episode_pngs(f)]
+    if len(filled) == 2:
+        problem = (f"Two image locations for EP {slug}: {filled[0][0]} ({len(_episode_pngs(filled[0][0]))} images) and "
+                   f"{filled[1][0]} ({len(_episode_pngs(filled[1][0]))} images). Keep one before running.")
+    if filled:
+        folder, layout = filled[0]
+    elif found:
+        folder, layout = found[0]
+    else:
+        folder, layout = base / slug / IMAGE_SUBDIR, "episode"
+    if len(found) == 2 and len(filled) < 2:
+        other = next(f for f, _ in found if f != folder)
+        notes.append(f"Ignoring empty alternative image folder {other}; using {folder}")
+    number = int(re.match(r"EP_([0-9]+)_", slug)[1])
+    try:
+        strangers = sorted(e.name for e in base.iterdir() if e.is_dir() and
+                           re.match(fr"EP_0*{number}_", e.name) and e.name.casefold() not in
+                           (slug.casefold(), (slug + "_IMAGES").casefold()))
+    except OSError:
+        strangers = []
+    if strangers:
+        notes.append(f"Other folders for episode {number} are never used as references: " + " | ".join(strangers))
+    return folder, layout, notes, problem
 
 
 def prepare(base, path, items):
     slug = build_ep_slug(path.stem)
     legacy = re.sub(r"[^A-Za-z0-9]+", "_", path.stem).strip("_")[:32]
-    folder = base / (slug + "_IMAGES")
-    if folder.is_symlink() or folder.is_junction() or folder.resolve().parent != base.resolve():
-        raise ValueError(f"Refusing redirected episode directory {folder}")
+    folder, layout, notes, problem = resolve_episode_dir(base, path)
+    if problem:
+        raise ValueError(problem)
+    owner = folder.parent if layout == "episode" else folder
+    for d in (owner, folder):
+        if d.exists() and (d.is_symlink() or d.is_junction()):
+            raise ValueError(f"Refusing redirected episode directory {d}")
+    owner.mkdir(exist_ok=True)
     folder.mkdir(exist_ok=True)
+    expected_parent = owner.resolve() if layout == "episode" else base.resolve()
+    if owner.resolve().parent != base.resolve() or folder.resolve().parent != expected_parent or \
+            folder.is_symlink() or folder.is_junction():
+        raise ValueError(f"Refusing redirected episode directory {folder}")
+    for note in notes:
+        log(note)
     state = dict(story_md_path=str(path.resolve()), story_md_name=path.name,
                  story_topic=extract_story_topic_name(path), story_slug=slug, legacy_slug=legacy,
-                 images_folder=str(folder.resolve()), videos_folder=str(base / "ALL STORY VID"))
+                 images_folder=str(folder.resolve()), videos_folder=str(base / "ALL STORY VID"),
+                 image_layout=layout, episode_dir=str(owner.resolve()))
     atomic(base / STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2).encode())
     return folder
 
@@ -2338,8 +3853,25 @@ DOM = r"""function inspectComposer(a) {
  const attachments=chipUnits
    .concat(Array.from(bySource.values(),imgs=>({el:imgs[0],imgs})))
    .sort((x,y)=>x.el===y.el?0:(x.el.compareDocumentPosition(y.el)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1));
- const loaded=attachments.every(u=>u.imgs.every(i=>i.complete&&i.naturalWidth>0)&&
+ // Every attachment needs its own loaded preview image: an empty chip is no identity evidence.
+ const loaded=attachments.every(u=>u.imgs.length>0&&u.imgs.every(i=>i.complete&&i.naturalWidth>0)&&
    !(u.el.matches(progress)||deep(progress,u.el).length));
+ const fnv=t=>{let h=0x811c9dc5;for(let i=0;i<t.length;i++){h^=t.charCodeAt(i);h=Math.imul(h,16777619)>>>0}
+   return t.length+':'+h.toString(16)};
+ const srcKey=u=>u.imgs[0]&&src(u.imgs[0])?fnv(src(u.imgs[0])):'';
+ const tagOf=u=>u.el.getAttribute('data-wg-ref-slot')||u.imgs[0]?.getAttribute('data-wg-ref-slot')||'';
+ // Bindings recorded at verification: position i keeps its tag (when the node survived) and the same preview
+ // source (when one was recorded). A replaced or reordered attachment fails one of the two.
+ const bindings=Array.isArray(a.bindings)?a.bindings:null;
+ const bindingOk=!a.ref||!bindings||(attachments.length===bindings.length&&attachments.every((u,i)=>{
+   const b=bindings[i]||{},t=tagOf(u);
+   return (!t||t===b.tag)&&(!b.key||srcKey(u)===b.key)&&!!(t||b.key);
+ }));
+ // Every verified node is still tagged at its own position: only a preview URL can have changed. Python then
+ // re-hashes the previews and accepts nothing but the same bytes; the Send gate itself stays bindingOk.
+ const bindingTagsOk=!!(a.ref&&bindings&&attachments.length===bindings.length&&attachments.every((u,i)=>{
+   const t=tagOf(u);return !!t&&t===(bindings[i]||{}).tag;
+ }));
  const expectedNames=Array.isArray(a.refNames)?a.refNames:[];
  const expectedSizes=Array.isArray(a.refSizes)?a.refSizes:[];
  const fields=chips.map(e=>e.textContent||'').concat(
@@ -2411,19 +3943,18 @@ DOM = r"""function inspectComposer(a) {
  const sends=bs.filter(explicit);
  const send=sends.length===1?sends[0]:
      (!sends.length&&exact&&value.trim()&&primary(rightmost)?rightmost:null);
- const canSend=!!(enabled(send)&&attached&&!busy&&onScreen(send)&&hit(send));
+ const canSend=!!(enabled(send)&&attached&&bindingOk&&!busy&&onScreen(send)&&hit(send));
  if(a.op==='refslots'){
    // Tag each verified attachment in document order. A tag from an earlier stage found at another
    // position proves the composer reordered attachments.
    const prefix=a.uploadId+':';
-   const tagOf=u=>u.el.getAttribute('data-wg-ref-slot')||u.imgs[0]?.getAttribute('data-wg-ref-slot')||'';
    const moved=!!a.uploadId&&attachments.some((u,i)=>tagOf(u).startsWith(prefix)&&tagOf(u)!==prefix+i);
    for(const el of deep('[data-wg-ref-slot]'))el.removeAttribute('data-wg-ref-slot');
    if(!a.uploadId||!a.ref||!attached)return {slots:null,count:attachments.length,moved};
    attachments.forEach((u,i)=>{u.el.setAttribute('data-wg-ref-slot',prefix+i);
      if(u.imgs[0])u.imgs[0].setAttribute('data-wg-ref-slot',prefix+i)});
    return {count:attachments.length,moved,slots:attachments.map((u,i)=>({i,img:!!u.imgs[0],w:u.imgs[0]?.naturalWidth||0,
-     h:u.imgs[0]?.naturalHeight||0,scheme:(u.imgs[0]?src(u.imgs[0]):'').split(':')[0]}))};
+     h:u.imgs[0]?.naturalHeight||0,scheme:(u.imgs[0]?src(u.imgs[0]):'').split(':')[0],tag:prefix+i,key:srcKey(u)}))};
  }
  if(a.op==='input'){
    // Stage 0 starts from an empty composer. A later stage adds files to the same unsent
@@ -2569,7 +4100,7 @@ DOM = r"""function inspectComposer(a) {
    window.addEventListener('click',guard,true);
    return {locatorSend:true};
  }
- return {editor:true,editorTag:ed.tagName,editorId:ed.id,empty,ready:canSend,exact,attached,busy,hasDraft,
+ return {editor:true,editorTag:ed.tagName,editorId:ed.id,empty,ready:canSend,exact,attached,bindingOk,bindingTagsOk,busy,hasDraft,
          notice:alerts,dialogText,length:value.length,source,draftSource:source,draftPreview:value.slice(0,40),
          units:attachments.length,picked:picked?picked.length:0,loaded,removeOk,foreign:foreign.length};
 }"""
@@ -2699,6 +4230,8 @@ class Slot:
         self.ref_names: List[str] = []
         self.ref_sizes: List[int] = []
         self.ref_types: List[Tuple[str, str]] = []
+        self.ref_bindings: Optional[List[Dict[str, str]]] = None
+        self.ref_digests: Optional[List[Optional[str]]] = None   # preview bytes per slot at verification
         self.ref = self.resync = self.preloaded = self.bound = False
         self.candidate = ""
         self.candidate_since = 0.0
@@ -2734,6 +4267,7 @@ class Slot:
         args = dict(op=op, id=self.cid, count=self.count, after=after, turn=self.turn,
                     userId=self.user_id, bound=self.bound, text=self.text, ref=self.ref,
                     uploadId=self.upload_id, refNames=list(self.ref_names), refSizes=list(self.ref_sizes),
+                    bindings=self.ref_bindings,
                     types=[list(t) for t in self.ref_types], libraryNames=list(REFERENCE_ASSETS.values()),
                     limitPattern=UPLOAD_LIMIT_PATTERN, **kwargs)
         state = await asyncio.wait_for(page.evaluate(DOM, args), 12)
@@ -2786,6 +4320,7 @@ class Slot:
     async def upload(self, refs):
         """Attach every planned reference to one unsent composer, in plan order, before any text."""
         self.upload_id = uuid.uuid4().hex
+        self.ref_bindings = self.ref_digests = None
         names, sizes = [r.name for r in refs], [r.size for r in refs]
         if not refs or len({n.casefold() for n in names}) != len(names):
             raise ValueError("Reference plan is empty or repeats a file name; identity cannot be verified")
@@ -2926,7 +4461,10 @@ class Slot:
                                "Nothing sent.") from None
 
     async def verify_previews(self, bound, refs):
-        """Compare local preview bytes with the planned files. A definite mismatch blocks the send."""
+        """Identity and order of every attachment before any text is pasted. Evidence per file is either
+        HASH (the local preview bytes equal the planned file) or STAGE (the file was added alone in its own
+        verified selection and nothing moved). A missing preview image is never accepted as evidence."""
+        self.ref_bindings = self.ref_digests = None
         tags = await self.inspect("refslots")
         for _ in range(3):
             if not tags.get("background"):
@@ -2936,13 +4474,18 @@ class Slot:
         if tags.get("moved"):
             self.force_incremental = True
             raise ReferenceMismatch(f"{self.name}: attachments changed position after verification. Nothing sent.")
-        if tags.get("slots") is None or tags.get("count") != len(refs):
+        slots = tags.get("slots")
+        if slots is None or tags.get("count") != len(refs):
             raise ReferenceMismatch(f"{self.name}: attachment previews changed before verification "
                                     f"({tags.get('count')} shown, {len(refs)} planned). Nothing sent.")
+        empty = [str(row.get("i", 0) + 1) for row in slots if not row.get("img") or not row.get("w")]
+        if empty:
+            raise ReferenceMismatch(f"{self.name}: attachment(s) {', '.join(empty)} show no loaded preview image, so "
+                                    "their identity cannot be verified. Nothing sent.")
         rows = await asyncio.wait_for(bound.evaluate(PREVIEW_HASH_JS, self.upload_id), 20)
         found = {r.get("i"): r for r in rows}
         index = {r.sha256: i for i, r in enumerate(refs)}
-        hashes, verified, unverified = set(), 0, []
+        hashes, evidence, unverified = set(), [], []
         for i, ref in enumerate(refs):
             row = found.get(i) or {}
             digest = row.get("hash")
@@ -2951,13 +4494,14 @@ class Slot:
                     raise ReferenceMismatch(f"{self.name}: duplicate attachment preview at position {i + 1}. Nothing sent.")
                 hashes.add(digest)
                 if digest == ref.sha256:
-                    verified += 1
+                    evidence.append(f"{i + 1}:HASH")
                     continue
                 if digest in index:
                     # Adding one file per selection fixes the order by construction.
                     self.force_incremental = True
                     raise OrderUnproven(f"{self.name}: attachment order mismatch, position {i + 1} shows "
-                                            f"{refs[index[digest]].name} instead of {ref.name}. Nothing sent.")
+                                        f"{refs[index[digest]].name} instead of {ref.name}. Nothing sent.")
+                # A re-encoded or resized preview matches no file; it needs one-file selection evidence.
             w, h = row.get("w") or 0, row.get("h") or 0
             if w and h:
                 ratio = w / h
@@ -2965,20 +4509,56 @@ class Slot:
                 other = [j for j, r in enumerate(refs) if j != i and abs(ratio / (r.width / r.height) - 1) <= 0.02]
                 if own > 0.08 and other:
                     self.force_incremental = True
-                    raise ReferenceMismatch(f"{self.name}: preview {i + 1} has the shape of {refs[other[0]].name}, "
-                                            f"not {ref.name}. Nothing sent.")
+                    raise OrderUnproven(f"{self.name}: preview {i + 1} has the shape of {refs[other[0]].name}, "
+                                        f"not {ref.name}. Nothing sent.")
             unverified.append(f"{i + 1}:{row.get('why') or 'transformed preview'}")
+            evidence.append(f"{i + 1}:STAGE({row.get('why') or 'transformed preview'})")
         if unverified and len(refs) > 1 and not self.staged_upload:
-            # Without matching preview bytes a multi-file selection does not prove the attached order.
+            # Without matching preview bytes a multi-file selection does not prove which file is where.
             self.force_incremental = True
             raise OrderUnproven(f"{self.name}: attachment order cannot be proven from previews "
                                 f"({', '.join(unverified)}). Nothing sent.")
-        detail = f"{verified}/{len(refs)} preview hashes match in order"
+        # Bound now; the page script re-checks these bindings inside the Send click itself.
+        self.ref_bindings = [{"tag": row.get("tag", ""), "key": row.get("key", "")} for row in
+                             sorted(slots, key=lambda r: r.get("i", 0))]
+        self.ref_digests = [(found.get(i) or {}).get("hash") for i in range(len(refs))]
+        hashed = sum(1 for e in evidence if e.endswith(":HASH"))
+        detail = f"{hashed}/{len(refs)} by preview bytes"
         if unverified:
-            detail += ("; not hash-verifiable " + ", ".join(unverified) +
-                       " (order fixed by one-file stages; names, sizes and count verified)")
-        log(f"{self.name}: references verified: {detail}")
-        return verified
+            detail += (f", {len(unverified)} by one-file selection evidence (preview not byte-comparable: "
+                       f"{', '.join(unverified)}; file name, size and position verified)")
+        log(f"{self.name}: attachment identity {' '.join(evidence)}: {detail}")
+        return hashed
+
+    async def rebind_previews(self, bound):
+        """The composer gave the verified previews new URLs while every tagged attachment stayed at its position
+        (a re-render). Accept only the same preview bytes under the new URLs; anything else fails closed."""
+        moved = ReferenceMismatch(f"{self.name}: an attachment changed or moved after verification. Nothing sent.")
+        digests = list(self.ref_digests or [])
+        if len(digests) != len(self.refs) or not all(digests):
+            raise moved                    # some preview was never byte-comparable: no safe re-check exists
+        self.ref_bindings = self.ref_digests = None
+        for _ in range(6):
+            tags = await self.inspect("refslots")
+            if tags.get("slots") is not None or tags.get("moved"):
+                break
+            await asyncio.sleep(0.5)       # a re-rendered preview may still be loading
+        slots = tags.get("slots")
+        if tags.get("moved") or slots is None or tags.get("count") != len(self.refs):
+            raise moved
+        rows = await asyncio.wait_for(bound.evaluate(PREVIEW_HASH_JS, self.upload_id), 20)
+        found = {r.get("i"): r for r in rows}
+        for i, old in enumerate(digests):
+            new = (found.get(i) or {}).get("hash")
+            if new != old:
+                raise ReferenceMismatch(f"{self.name}: attachment {i + 1} changed or moved after verification (its "
+                                        f"preview now shows {'different bytes' if new else 'no comparable bytes'}). "
+                                        "Nothing sent.")
+        self.ref_bindings = [{"tag": row.get("tag", ""), "key": row.get("key", "")} for row in
+                             sorted(slots, key=lambda r: r.get("i", 0))]
+        self.ref_digests = digests
+        log(f"{self.name}: attachment preview URLs changed with every attachment in place; identical preview bytes "
+            "re-verified and bindings refreshed")
 
     async def foreground(self, bound):
         if self.page is not bound or bound.is_closed():
@@ -3121,6 +4701,7 @@ class Slot:
             self.refs = list(refs)
             self.ref = bool(self.refs)
             self.ref_names, self.ref_sizes, self.ref_types = [], [], []
+            self.ref_bindings = self.ref_digests = None
             self.upload_id = ""
             recovering = self.resync
             await self.restore()
@@ -3181,6 +4762,7 @@ class Slot:
                 deadline = time.monotonic() + 90
                 stable = 0
                 misses = 0
+                rebound = False
                 while time.monotonic() < deadline:
                     await asyncio.sleep(0.45)
                     if self.page is not bound:
@@ -3193,6 +4775,15 @@ class Slot:
                     if st.get("scopePending"):
                         stable = 0
                         continue
+                    if self.ref_bindings and st.get("editor") and st.get("bindingOk") is False:
+                        if st.get("bindingTagsOk") and not rebound:
+                            # Same nodes at the same positions, new preview URLs: re-hash once per paste.
+                            rebound = True
+                            await self.rebind_previews(bound)
+                            stable = 0
+                            continue
+                        raise ReferenceMismatch(f"{self.name}: an attachment changed or moved after verification. "
+                                                "Nothing sent.")
                     if not st.get("exact"):
                         stable = 0
                         misses += 1
@@ -3471,6 +5062,10 @@ SWITCH_PROMPT = (
 def resolve_references(plan, folder, library, seen, stamps):
     """Validated files for one plan, aligned 1:1 with plan.refs. Episode files come only from this folder."""
     refs, digests = [], {}
+    banned = [r for r in plan.refs if (("image", r.image) if r.image is not None else ("asset", r.asset))
+              in getattr(plan, "exclusions", [])]
+    if banned:
+        raise ValueError(f"IMG-{plan.n:02d}: {banned[0].key} is excluded by the blueprint. Nothing sent.")
     for ref in plan.refs:
         if ref.image is not None:
             m = ref.image
@@ -3502,7 +5097,8 @@ def resolve_references(plan, folder, library, seen, stamps):
     return refs
 
 
-async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False, scan=None, plans=None, library=None):
+async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False, scan=None, plans=None, library=None,
+                  ep=None, story=None):
     if len(pages) != 2 or pages[0] is pages[1] or any(p.context is not context for p in pages):
         raise RuntimeError("Two distinct Brave pages in the same profile are required")
     seen, pending = scan if scan is not None else await asyncio.to_thread(inventory, folder, items, report=True)
@@ -3510,7 +5106,7 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
         return
     if plans is None:
         raise RuntimeError(f"{folder.name}: no reference plans")
-    library = library or ReferenceLibrary(folder.parent)
+    library = library or ReferenceLibrary(folder.parent.parent if folder.name.casefold() == IMAGE_SUBDIR else folder.parent)
     blocks = effective_blocks(plans, set(seen))
     blocked = [f"IMG-{n:02d}: " + "; ".join(blocks[n]) for n in sorted(pending) if n in blocks]
     if blocked:
@@ -3522,10 +5118,11 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
         if problems:
             raise ValueError(f"{folder.name}: permanent references unavailable, nothing sent:\n" + "\n".join(problems))
     stamps = {n: fingerprint(output(folder, n)) for n in seen}
-    rejected: Dict[int, str] = {}
-    # As in the former IMG-01 phase and the phase after it, every image gets its own first try plus two catch-ups,
-    # counted per image: a dependent never spends a try while it waits for a missing reference.
-    attempts: collections.Counter = collections.Counter()
+    completed = await asyncio.to_thread(completed_fingerprints, folder, seen)
+    if ep is not None:
+        await asyncio.to_thread(note_replacements, folder, ep, story, completed)
+        await asyncio.to_thread(write_routing_state, folder, ep, story, plans, completed,
+                                    library.verified)
     ui = asyncio.Lock()
     save = asyncio.Lock()
     episode_cids: Dict[str, str] = {}
@@ -3577,10 +5174,14 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
             finally:
                 cooldown.resumed.set()
 
-    async def produce(slot, n, retry):
+    async def produce(slot, n):
         dst = output(folder, n)
         plan = plans[n]
         waits = 0
+        missing = [d for d in plan.deps if d not in seen]
+        if missing:
+            raise RuntimeError(f"IMG-{n:02} needs " + ", ".join(f"IMG-{d:02d}" for d in missing) +
+                               ", which are not saved yet. Nothing sent.")
         while True:
             epoch, observed = slot.switches, revision
             try:
@@ -3599,7 +5200,7 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 await offer_switch(slot, exc, epoch, observed)
                 if epoch == slot.switches:
                     waits += 1
-                    if retry or waits > MAX_RATE_LIMIT_WAITS_PER_ITEM:
+                    if waits > MAX_RATE_LIMIT_WAITS_PER_ITEM:
                         raise
             except Exception:
                 if epoch == slot.switches:
@@ -3624,120 +5225,116 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 raise SaveFailed(f"Cannot safely save {dst}: {exc}") from exc
             seen[n] = dh
             stamps[n] = fingerprint(dst)
+            completed[n] = {"file": dst.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                            "saved": datetime.now().isoformat(timespec="seconds")}
             del pending[n]
             log(f"{slot.name}: SAVED {dst.name}")
             if n == 1:
-                log(f"Master verified: {dst.name}. TAB-1 odd / TAB-2 even.")
-
-    class Round:
-        def __init__(self, numbers):
-            self.scheduled, self.done, self.failed = set(numbers), set(), set()
-            self.tick = asyncio.Event()
-
-        def notify(self):
-            tick, self.tick = self.tick, asyncio.Event()
-            tick.set()
-
-    async def next_ready(slot, queue, state):
-        """First queued item whose dependencies are saved. Items whose dependency failed wait for a later round."""
-        noted = set()
-        while queue:
-            tick = state.tick
-            for n in list(queue):
-                waiting = [d for d in plans[n].deps if d not in seen]
-                if not waiting:
-                    return n
-                dead = [d for d in waiting if d in state.failed or d in rejected or d not in state.scheduled
-                        or d in state.done]
-                if dead:
-                    queue.remove(n)
-                    state.failed.add(n)
-                    state.done.add(n)
-                    log(f"{slot.name}: IMG-{n:02} deferred, it needs IMG-{dead[0]:02d} which is not available this round")
-                    state.notify()
-                    continue
-                if n not in noted:
-                    noted.add(n)
-                    log(f"{slot.name}: IMG-{n:02} waiting for " + ", ".join(f"IMG-{d:02d}" for d in waiting))
-            if queue:
-                await tick.wait()
-        return None
-
-    async def worker(slot, numbers, state):
-        queue = list(numbers)
-        try:
-            while queue:
-                n = await next_ready(slot, queue, state)
-                if n is None:
-                    return
-                queue.remove(n)
-                retry = attempts[n]
-                attempts[n] += 1
-                try:
-                    await produce(slot, n, retry)
-                except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, SaveFailed):
-                    # A third chat or an unconfirmed resend would violate the episode contract.
-                    raise
-                except ReferenceRejected as exc:
-                    slot.resync = True
-                    rejected[n] = str(exc)
-                    state.failed.add(n)
-                    log(f"{slot.name}: IMG-{n:02} stopped: {exc}")
-                except Exception as exc:
-                    slot.resync = True
-                    state.failed.add(n)
-                    reason = " ".join(str(exc).split()) or "Timed out waiting for the composer, upload or result"
-                    log(f"{slot.name}: IMG-{n:02} failed ({type(exc).__name__}) {reason}")
-                finally:
-                    state.done.add(n)
-                    state.notify()
-        finally:
-            for n in queue:
-                state.done.add(n)
-            state.notify()
-
-    def hopeless(n, seen_deps=()):
-        """True when an image can never run: its own budget is spent or a reference can never exist."""
-        if n in rejected or attempts[n] >= 3:
-            return True
-        return any(d in pending and d not in seen_deps and hopeless(d, seen_deps + (n,)) for d in plans[n].deps)
-
-    async def complete(numbers):
-        round_no = 0
-        while True:
-            missing = [n for n in numbers if n in pending and not hopeless(n)]
-            if not missing:
-                break
-            if round_no:
-                log(f"Catch-up round {round_no}: " + ", ".join(f"IMG-{n:02} (try {attempts[n] + 1}/3)" for n in missing))
-            before = sum(attempts.values())
-            state = Round(missing)
-            workers = [asyncio.create_task(worker(slots[i], [n for n in missing if n % 2 == 1 - i], state))
-                       for i in range(2)]
+                log(f"Master verified: {dst.name}. TAB-1 odd / TAB-2 even, strict sequential order.")
+        if ep is not None:
             try:
-                await asyncio.gather(*workers)
-            finally:
-                for task in workers:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
-                pages[:] = [slot.page for slot in slots]
-            round_no += 1
-            if sum(attempts.values()) == before:
-                break               # nothing could start: every remaining image waits for a missing reference
-        missing = [n for n in numbers if n in pending]
-        if missing:
-            labels = ", ".join(f"IMG-{n:02}" for n in missing)
-            why = "".join(f"\n  IMG-{n:02}: {rejected[n]}" for n in missing if n in rejected)
-            raise RuntimeError(f"{folder.name}: still missing after up to 3 tries per image: {labels}{why}")
+                await asyncio.to_thread(write_routing_state, folder, ep, story, plans, completed,
+                                        library.verified)
+            except OSError as exc:
+                log(f"Routing state not updated ({short_err(exc)}); the saved image is unaffected")
 
     if 1 in seen:
-        log(f"Master verified: {output(folder, 1).name}. TAB-1 odd / TAB-2 even.")
-    # One dependency-aware pass: an image waits only for the generated references it actually uses.
-    await complete(sorted(items))
+        log(f"Master verified: {output(folder, 1).name}. TAB-1 odd / TAB-2 even, strict sequential order.")
+    order = [n for n in sorted(items) if n in pending]
+    log(f"{folder.name}: strict sequential order " + ", ".join(f"IMG-{n:02d}" for n in order))
+    try:
+        for n in order:
+            slot = slots[0] if n % 2 else slots[1]
+            plan = plans[n]
+            log(f"IMG-{n:02} routing: {plan.rule} {plan.category} | Folder 1: "
+                f"{', '.join(REFERENCE_ASSETS[k] for k in plan.assets) or 'none'} | Folder 2: "
+                f"{', '.join(f'IMG-{d:02d}' for d in plan.deps) or 'none'} | {len(plan.refs)} upload(s)")
+            for attempt in range(1, 4):
+                try:
+                    await produce(slot, n)
+                    break
+                except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, SaveFailed, ReferenceRejected):
+                    # A third chat, an unconfirmed resend or a rejected reference set stops the episode here.
+                    # A rate limit that outlasts its waits costs one try, as in V11.18.
+                    raise
+                except Exception as exc:
+                    slot.resync = True
+                    reason = " ".join(str(exc).split()) or "Timed out waiting for the composer, upload or result"
+                    log(f"{slot.name}: IMG-{n:02} try {attempt}/3 failed ({type(exc).__name__}) {reason}")
+                    if attempt == 3:
+                        later = [f"IMG-{m:02d}" for m in order if m > n]
+                        raise RuntimeError(f"{folder.name}: IMG-{n:02} failed 3 tries. Strict sequential order stops "
+                                           f"here" + (f"; not started: {', '.join(later)}" if later else "")) from exc
+    finally:
+        pages[:] = [slot.page for slot in slots]
     _, missing = await asyncio.to_thread(inventory, folder, items)
     if missing:
         raise ValueError(f"Incomplete or duplicate episode outputs in {folder}: {list(missing)}")
+
+
+def completed_fingerprints(folder, seen):
+    out = {}
+    for n in sorted(seen):
+        path = output(folder, n)
+        data = path.read_bytes()
+        out[n] = {"file": path.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                  "saved": datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")}
+    return out
+
+
+def load_routing_state(folder):
+    try:
+        data = json.loads((folder / ROUTING_STATE_FILE).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def note_replacements(folder, ep, story, completed):
+    """Report completed images that differ from the last run. An owner-approved replacement is kept and used."""
+    state = load_routing_state(folder)
+    if not state:
+        return []
+    if state.get("episode") != ep.episode or (story and state.get("story_md_name") not in (None, story.get("story_md_name"))):
+        log(f"Ignoring {ROUTING_STATE_FILE} in {folder}: it belongs to another episode or story")
+        return []
+    changed = []
+    for key, old in (state.get("completed") or {}).items():
+        m = re.fullmatch(r"IMG-([0-9]+)", key)
+        if not m or not isinstance(old, dict):
+            continue
+        n = int(m[1])
+        now = completed.get(n)
+        if now is None:
+            log(f"{key} recorded as completed in the last run is missing or invalid now; it will be generated again")
+        elif now["sha256"] != old.get("sha256"):
+            changed.append(n)
+            log(f"{key} was replaced since the last run; the replacement is kept and used as the reference")
+    return changed
+
+
+def write_routing_state(folder, ep, story, plans, completed, statuses=None):
+    """Episode-local routing state. No conversation ids, URLs, cookies or credentials are stored.
+    statuses (library.verified) name the permanent file variant actually uploaded."""
+    done = set(completed)
+    blocks = effective_blocks(plans, done)
+    records = [routing_record(plan, ep, ep.items[n], plan_status(plan, done, blocks)[0], statuses)
+               for n, plan in sorted(plans.items())]
+    designs = {f"IMG-{n:02d}": {"design": p.design, "file": asset_file(p.poster, statuses) if p.poster else None,
+                                "reason": p.design_reason} for n, p in sorted(plans.items()) if p.thumbnail}
+    state = {
+        "version": VERSION, "updated": datetime.now().isoformat(timespec="seconds"),
+        "episode": ep.episode, "story_md_name": (story or {}).get("story_md_name"),
+        "story_topic": (story or {}).get("story_topic"), "story_slug": ep.slug,
+        "images_folder": str(folder.resolve()), "image_layout": "episode" if folder.name.casefold() == IMAGE_SUBDIR
+        else "legacy",
+        "completed": {f"IMG-{n:02d}": completed[n] for n in sorted(completed)},
+        "anchors": ep.registry.snapshot(), "thumbnail_design": designs,
+        "pending_dependencies": {f"IMG-{n:02d}": [f"IMG-{d:02d}" for d in p.deps if d not in done]
+                                 for n, p in sorted(plans.items()) if n not in done},
+        "routing": records,
+    }
+    atomic(folder / ROUTING_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 class SaveFailed(RuntimeError):
@@ -3849,7 +5446,7 @@ async def connect(p, cfg, default_profile, named):
 
 def episode_folder(base, path):
     """The folder prepare() uses for this story, computed without creating anything."""
-    return base / (build_ep_slug(path.stem) + "_IMAGES")
+    return resolve_episode_dir(base, path)[0]
 
 
 def light_png_ok(path):
@@ -3879,52 +5476,64 @@ def validate_reference_config(cfg):
 
 
 def report_library(library):
-    print(f"\nPERMANENT REFERENCE LIBRARY: {library.root}")
+    print(f"\nFOLDER 1 - PERMANENT REFERENCE LIBRARY: {library.root}")
     problem = library.directory_problem()
     print("  Directory: " + (problem or "FOUND (read-only; never created, renamed or modified)"))
     statuses = {}
     for key, name in REFERENCE_ASSETS.items():
         statuses[key] = library.check(key)
-        print(f"  {key:<18} {name!r:<42} {statuses[key].describe()}")
+        used = statuses[key].name if statuses[key].name != name else name
+        print(f"  {FOLDER1_SHORT[key]:<9} {key:<18} {used!r:<42} {statuses[key].describe()}")
     return statuses
 
 
-def report_plans(base, path, items, plans, statuses):
-    """Print every ordered plan. Returns problems that would stop a live run for images still to generate."""
+def plan_story(path, cfg):
+    """Parse and route one story: (items, plans, ep)."""
+    details = {}
+    items = parse(path, details=details)
+    plans, ep = plan_episode(items, details, cfg, episode=extract_episode_number(path.stem),
+                             slug=build_ep_slug(path.stem))
+    return items, plans, ep
+
+
+def report_plans(base, path, items, plans, ep, statuses, routing_json=False):
+    """Print the routing manifest and every ordered plan. Returns problems that would stop a live run."""
     ep_no = extract_episode_number(path.stem) or 0
-    folder = episode_folder(base, path)
-    print(f"  EPISODE OUTPUT FOLDER: {folder} ({'exists' if folder.is_dir() else 'created on the live run'})")
+    folder, layout, notes, dir_problem = resolve_episode_dir(base, path)
+    print(f"  FOLDER 2 - EPISODE OUTPUT FOLDER: {folder} ({layout} layout, "
+          f"{'exists' if folder.is_dir() else 'created on the live run'})")
+    for note in notes:
+        print(f"  Note: {note}")
+    problems = [f"EP {ep_no}: {dir_problem}"] if dir_problem else []
     done = {n for n in items if folder.is_dir() and light_png_ok(output(folder, n))}
     blocks = effective_blocks(plans, done)
-    problems = []
+    print(f"\n  EP-{ep_no:02d} ROUTING MANIFEST")
+    for line in manifest_lines(ep, plans, done, blocks, statuses):
+        print("  " + line)
     for n in sorted(items):
         plan = plans[n]
-        print(f"\n  EP-{ep_no:02d} | IMG-{n:02d}" + (" | THUMBNAIL" if plan.thumbnail else "") + f" | plan source: {plan.origin}")
+        status, missing = plan_status(plan, done, blocks, statuses)
+        print(f"\n  EP-{ep_no:02d} | IMG-{n:02d}" + (" | THUMBNAIL" if plan.thumbnail else "") +
+              f" | {plan.rule} | {plan.category} | plan source: {plan.origin}")
         print(f"    Output: {output(folder, n).name} - " +
-              ("DONE (valid PNG header; resume keeps it)" if n in done else "TO GENERATE"))
-        why_blocked = blocks.get(n, [])
-        status, missing = ("BLOCKED" if why_blocked else "READY"), []
+              ("COMPLETED (valid PNG header; resume keeps it)" if n in done else "TO GENERATE"))
+        if plan.thumbnail:
+            print(f"    Thumbnail design: {plan.design or 'none'} ({plan.design_reason or 'no poster'}) | "
+                  f"text mode: {plan.text_mode}")
         for i, ref in enumerate(plan.refs, 1):
             if ref.image is not None:
                 name = output(folder, ref.image).name
-                if ref.image in done:
-                    state = "READY (validated PNG header)"
-                elif ref.image in items:
-                    state = "PENDING (generated in this run before IMG-%02d)" % n
-                    status = status if status == "BLOCKED" else "PENDING"
-                else:
-                    state, status = "BLOCKED (not generated in this episode)", "BLOCKED"
+                state = ("READY (validated PNG header)" if ref.image in done else
+                         f"PENDING (generated in this run before IMG-{n:02d})" if ref.image in items else
+                         "BLOCKED (not generated in this episode)")
             else:
                 asset = statuses[ref.asset]
                 name = asset.name
-                if asset.ok:
-                    state = "READY (permanent asset)"
-                else:
-                    state, status = f"BLOCKED: MISSING OR INVALID PERMANENT ASSET - {asset.reason}", "BLOCKED"
-                    missing.append(f"{asset.name}: {asset.reason}")
+                state = ("READY (permanent asset)" if asset.ok else
+                         f"BLOCKED: MISSING OR INVALID PERMANENT ASSET - {asset.reason}")
             print(f"    REF-{i:02d}:")
-            print(f"      Source: {ref.source}")
-            print(f"      Role: {'; '.join(ref.roles)}")
+            print(f"      Source: {'FOLDER 2 - CURRENT EPISODE' if ref.image is not None else 'FOLDER 1 - ' + ref.source}")
+            print(f"      Role: {'; '.join(ref.roles)} [{', '.join(dict.fromkeys(role_code(r) for r in ref.roles))}]")
             print(f"      File: {name}")
             print(f"      Status: {state}")
             if ref.evidence:
@@ -3933,22 +5542,29 @@ def report_plans(base, path, items, plans, statuses):
         print(f"    Dependency Status: {status}")
         for note in plan.notes:
             print(f"    Note: {note}")
-        for why in (why_blocked if n not in done else plan.blocked):
+        for why in (blocks.get(n, []) if n not in done else plan.blocked):
             print(f"    BLOCKED: {why}")
         print("    Expected Generated Images: 1")
         if n not in done and status == "BLOCKED":
-            problems += [f"EP {ep_no} IMG-{n:02d}: {why}" for why in why_blocked + missing]
+            problems += [f"EP {ep_no} IMG-{n:02d}: {why}" for why in blocks.get(n, []) + missing]
+    if routing_json:
+        print(f"\n  EP-{ep_no:02d} ROUTING JSON")
+        for n in sorted(items):
+            status = plan_status(plans[n], done, blocks, statuses)[0]
+            print(json.dumps(routing_record(plans[n], ep, items[n], status, statuses), ensure_ascii=False))
     return problems
 
 
 def preflight(base, batch, library):
-    """Stop before browser startup when an image still to generate has an unresolvable reference."""
+    """Show every routing manifest, then stop before browser startup on any unresolvable reference."""
     problems, needed = [], set()
-    for path, items, plans in batch:
-        folder = episode_folder(base, path)
+    for path, items, plans, ep in batch:
+        folder, layout, notes, dir_problem = resolve_episode_dir(base, path)
         ep_no = extract_episode_number(path.stem)
+        if dir_problem:
+            problems.append(f"EP {ep_no}: {dir_problem}")
         # Same rule as the run itself: invalid files and dHash duplicates are regenerated.
-        pending = set(inventory(folder, items)[1]) if folder.is_dir() else set(items)
+        pending = set(inventory(folder, items)[1]) if folder.is_dir() and not dir_problem else set(items)
         blocks = effective_blocks(plans, set(items) - pending)
         for n in sorted(pending):
             problems += [f"EP {ep_no} IMG-{n:02d}: {why}" for why in blocks.get(n, [])]
@@ -3956,10 +5572,19 @@ def preflight(base, batch, library):
     if needed:
         problem = library.directory_problem()
         problems += [problem] if problem else library.verify(sorted(needed))
+    statuses = {key: library.verified.get(key) or library.check(key) for key in REFERENCE_ASSETS}
+    for path, items, plans, ep in batch:
+        folder, layout, _, _ = resolve_episode_dir(base, path)
+        pending = set(inventory(folder, items)[1]) if folder.is_dir() else set(items)
+        done = set(items) - pending
+        log(f"EP-{extract_episode_number(path.stem):02d} ROUTING MANIFEST")
+        for line in manifest_lines(ep, plans, done, effective_blocks(plans, done), statuses, folder, layout):
+            log("  " + line)
     if problems:
         raise ValueError("Batch stopped before browser startup. Reference problems:\n" + "\n".join(problems))
     if needed:
-        log(f"Permanent references verified ({len(needed)}): " + ", ".join(REFERENCE_ASSETS[k] for k in sorted(needed)))
+        log(f"Permanent references verified ({len(needed)}): " +
+            ", ".join(library.verified[k].name for k in sorted(needed)))
 
 
 async def live(base, plans, profile=None, library=None):
@@ -3973,17 +5598,19 @@ async def live(base, plans, profile=None, library=None):
         if not 0 < float(cfg[field]) < float("inf"):
             raise ValueError(f"Invalid {field}")
     library = library or ReferenceLibrary(base)
-    summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})" for path, items, _ in plans)
-    log(f"AGENT 2 {VERSION} — CHATGPT DUAL-TAB IMAGE GENERATOR")
+    summary = ", ".join(f"EP{extract_episode_number(path.stem):02d} ({len(items)})" for path, items, _, _ in plans)
+    log(f"AGENT 2 {VERSION} — CHATGPT DUAL-TAB IMAGE GENERATOR (strict sequential order)")
     log(f"Episodes: {summary}")
     log(f"Profile: {selected.resolve()}")
-    log(f"Permanent reference library: {library.root}")
+    log(f"Folder 1 permanent reference library: {library.root}")
     pages = []
     cooldown = Cooldown()
     async with AsyncExitStack() as stack:
         context = None
-        for path, items, refplans in plans:
+        for path, items, refplans, ep in plans:
             folder = prepare(base, path, items)
+            log(f"Folder 2 current episode images: {folder}")
+            story = dict(story_md_name=path.name, story_topic=extract_story_topic_name(path))
             scan = await asyncio.to_thread(inventory, folder, items, report=True)
             if not scan[1]:
                 log(f"{folder.name}: all {len(items)} verified, skipped")
@@ -4003,7 +5630,7 @@ async def live(base, plans, profile=None, library=None):
             await pages[0].bring_to_front()
             log("TAB-1 and TAB-2 opened in the same Brave context.")
             await episode(context, cfg, folder, items, cooldown, pages, preloaded=True, scan=scan,
-                          plans=refplans, library=library)
+                          plans=refplans, library=library, ep=ep, story=story)
             log(f"Complete: {folder.name} ({len(items)} verified)")
 
 
@@ -4012,11 +5639,16 @@ def main():
     parser = argparse.ArgumentParser(description="WO GALI Agent 2 " + VERSION, allow_abbrev=False)
     parser.add_argument("selector", help="43 | 41-45 | 41,43,45")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--routing-json", action="store_true",
+                        help="with --dry-run: also print one routing JSON record per image")
     parser.add_argument("--profile", metavar="NAME",
                         help="use ./brave_profiles/NAME on its own CDP port (default: config.json profile)")
     opt = parser.parse_args()
     if opt.profile is not None and (not PROFILE_NAME_RE.fullmatch(opt.profile) or opt.profile.endswith(".") or os.path.isreserved(opt.profile)):
         parser.error("--profile NAME: letters, digits, '_', '.', '-' only (no paths)")
+    if opt.routing_json and not opt.dry_run:
+        parser.error("--routing-json is a dry-run report; the live run stores the same records in "
+                     + ROUTING_STATE_FILE)
     base = Path(__file__).resolve().parent
     cfg = load_config(base / "config.json")
     validate_reference_config(cfg)
@@ -4030,10 +5662,9 @@ def main():
     for path in discover(base, opt.selector):
         if opt.dry_run:
             print(f"\n{VERSION} {path}")
-        details = {}
-        items = parse(path, dry_run=opt.dry_run, details=details)
-        refplans, _ = plan_episode(items, details, cfg)
-        plans.append((path, items, refplans))
+            parse(path, dry_run=True)
+        items, refplans, ep = plan_story(path, cfg)
+        plans.append((path, items, refplans, ep))
         if opt.dry_run:
             for n in (1, 2):
                 if n not in items:
@@ -4042,16 +5673,17 @@ def main():
                 composed = message(n, items[n], refplans[n])
                 print(f"  FINAL IMG-{n:02d} chars={len(composed)} "
                       f"first160={composed[:160]!r} last140={composed[-140:]!r}")
-            problems += report_plans(base, path, items, refplans, statuses)
+            problems += report_plans(base, path, items, refplans, ep, statuses, opt.routing_json)
     if opt.dry_run:
-        total = sum(len(p) for _, p, _ in plans)
-        refs = sum(len(rp[n].refs) for _, _, rp in plans for n in rp)
+        total = sum(len(p) for _, p, _, _ in plans)
+        refs = sum(len(rp[n].refs) for _, _, rp, _ in plans for n in rp)
         if problems:
             print("\nDRY RUN FOUND REFERENCE PROBLEMS (a live run stops before browser startup):")
             for problem in problems:
                 print("  " + problem)
             raise ValueError(f"{len(problems)} reference problem(s) in {len(plans)} stories; nothing was changed")
-        print(f"DRY RUN OK: {len(plans)} stories, {total} prompts, {refs} planned reference attachments")
+        print(f"DRY RUN OK: {len(plans)} stories, {total} prompts, {refs} planned reference attachments, "
+              "strict sequential order")
         return
     preflight(base, plans, library)
     prevent_windows_sleep(True)
