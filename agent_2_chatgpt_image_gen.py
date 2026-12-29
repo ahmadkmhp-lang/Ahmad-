@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.19 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.20 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 V11.19: permanent dual-folder reference routing. Folder 1 is the read-only library in
@@ -10,6 +10,14 @@ Anchors: the approved WO GALI ghost's Folder 2 anchors come only from frames gen
 earlier episode anchor (never from IMG-01 or a REF: NONE frame). IMG-G1 is the image Rule 4 uploads: the
 first anchor frame, replaced by the face anchor once a frame that explicitly shows her face has run Rule 3.
 An episode-specific ghost seen in IMG-01 gets IMG-01 as a provisional anchor, reported in the manifest.
+V11.20: an accepted prompt is never sent twice (a per-image generation transaction is persisted before the click;
+after it only that same turn is recovered, also across restarts; only a finished turn that keeps answering with a
+refusal or a rate limit and never showed an image is a rejected request, and a refused thumbnail waits for the
+owner); Design A/B/C in any letter case; thumbnails recognised from their heading or instruction; completed images
+are checked against recorded input fingerprints (stale outputs are generated again, owner-approved images are
+kept); dry run and live run share one inventory audit; generated outputs must meet the prompt's geometry (vertical
+9:16 by default): a mismatched download is kept aside and never resent, an existing mismatched image is reported
+and kept.
 """
 from __future__ import annotations
 
@@ -20,6 +28,7 @@ import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -36,7 +45,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 
-VERSION = "V11.19"
+VERSION = "V11.20"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -88,6 +97,17 @@ BUSY_TEXT_RE = re.compile(
     r"\bimage creation in progress\b|\bthinking\b|\bworking on (?:it|your)|\bgetting started\b|\balmost (?:done|there)\b",
     re.I,
 )
+# A standalone status line of a reply in progress ("Creating image", "Thinking", "Getting started"). Only a whole
+# short line counts: "I can't help with creating an image ..." is a finished answer, not a status.
+BUSY_LINE_RE = re.compile(
+    r"\W*(?:(?:creating|generating|making|rendering|drawing|editing|preparing)\s+(?:(?:an?|the|your|one)\s+)?"
+    r"(?:new\s+)?image|image creation in progress|thinking|working on (?:it|your (?:image|request))|getting started|"
+    r"almost (?:done|there))\W*", re.I)
+
+
+def busy_status(notice):
+    """True when a line of the notice is only a status label of a reply that is still running."""
+    return any(BUSY_LINE_RE.fullmatch(line.strip()) for line in (notice or "").splitlines() if line.strip())
 EPISODE_TOPIC_REGISTRY: Dict[int, Tuple[str, str]] = {
     7: ("बाथरूम के नल की आवाज", "Raat_Teen_Baje_ka_Nal"),
     8: ("पड़ोसी की खिड़की", "Padosi_ki_Khidki"),
@@ -660,6 +680,10 @@ class ReferenceLibrary:
             hashes[digest] = key
         return problems
 
+    def statuses(self):
+        """Status of all six permanent files (verified ones from the cache, the others checked read-only now)."""
+        return {key: self.verified.get(key) or self.check(key) for key in REFERENCE_ASSETS}
+
 
 # ── deterministic dual-folder reference planner ───────────────────────
 TOKEN_ALIASES = {
@@ -688,7 +712,118 @@ ANCHOR_LINE_RE = re.compile(
     re.I | re.M)
 DESIGN_LINE_RE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?[ \t]*(?:THUMBNAIL[ \t]+)?DESIGN[ \t]+(?P<d>[A-Z])\b[ \t]*(?:\*\*)?[ \t]*"
-    r"(?:=|:|->|→)[ \t]*(?:\*\*)?[ \t]*(?P<target>[^\n]+?)[ \t]*(?:\*\*)?[ \t]*$", re.M)
+    r"(?:=|:|->|→)[ \t]*(?:\*\*)?[ \t]*(?P<target>[^\n]+?)[ \t]*(?:\*\*)?[ \t]*$", re.M | re.I)
+# Thumbnail purpose (EpisodeText.is_thumbnail): a heading segment such as "Final cover" or "Poster", an opening such
+# as "Final YouTube Shorts thumbnail ...", or a sentence-initial instruction "Generate the final YouTube thumbnail".
+THUMB_HEADER_SEGMENT_RE = re.compile(
+    r"(?:(?:the|final|finished|episode|youtube|shorts|cinematic|baked|official|v6\.1|wo\s+gali)\s+)*"
+    r"(?:cover|poster)(?:\s+(?:art|image|design|frame))?", re.I)
+# Matched only at the very start of the prompt: "Final YouTube Shorts thumbnail ..." labels the item, while
+# "Riya looks at a YouTube thumbnail on her phone" or "The episode thumbnail glows ..." later on is scene content.
+# The label must end there ("Final YouTube thumbnail: ...", "... thumbnail for EP 40", "... thumbnail, 9:16"):
+# "The final thumbnail she posted glows ..." starts a scene sentence.
+# "Baked V6.1 thumbnail poster ...", "Finished 1080x1920 true vertical WO GALI V6.1 thumbnail poster, ...",
+# "Thumbnail archetype Terror Duo ..." label the image; "Riya looks at a thumbnail poster on her phone" is scene content:
+# every word before the phrase in its sentence must be a label word (article, style word, size, number).
+THUMB_POSTER_PHRASE_RE = re.compile(r"\b(?:thumbnail\s+(?:poster|archetype)|poster\s+thumbnail)\b", re.I)
+THUMB_LABEL_WORD_RE = re.compile(
+    r"(?:the|a|an|this|one|our|baked|youtube|shorts|horror|v\d+(?:\.\d+)?|cinematic|premium|final|finished|complete|"
+    r"completed|vertical|9:16|wo|gali|dark|flat|2d|webtoon|official|true|episode|ep|new|bold|scary|creepy|spooky|eerie|"
+    r"gothic|haunting|haunted|terrifying|dramatic|stylized|stylised|illustrated|painted|digital|minimal|high|contrast|"
+    r"\d+|\d{3,4}[x×]\d{3,4}|[a-z0-9]+(?:-[a-z0-9]+)+|[^\w\s]+)", re.I)
+# A relative clause belongs to the noun before it: "Thumbnail poster of a ghost that stands behind Riya".
+RELATIVE_CLAUSE_RE = re.compile(r"\b(?:that|which|who|whom|whose|where|while)\b", re.I)
+
+
+def _main_clause_verb(text):
+    """A finite scene verb in text, ignoring relative clauses ('... of a ghost that stands behind Riya')."""
+    return bool(SCENE_VERB_RE.search(RELATIVE_CLAUSE_RE.split(text, maxsplit=1)[0]))
+
+
+def _thumb_poster_label(text):
+    """A 'thumbnail poster' / 'poster thumbnail' / 'thumbnail archetype' phrase used as the image's label."""
+    for m in THUMB_POSTER_PHRASE_RE.finditer(text):
+        start = max(text.rfind(c, 0, m.start()) for c in ".;:!?\n") + 1
+        # "V6.1" and "9:16" are not sentence ends.
+        while start > 0 and re.search(r"(?:\bV\d|\b\d{1,2})[.:]$", text[:start], re.I):
+            start = max(text.rfind(c, 0, start - 1) for c in ".;:!?\n") + 1
+        words = [w for w in (re.sub(r"^[^\w]+|[^\w]+$", "", w) for w in text[start:m.start()].split()) if w]
+        # "A thumbnail poster hangs on the wall" continues as a scene sentence.
+        clause = re.split(r"[,.;:!?\n]", text[m.end():], maxsplit=1)[0]
+        if len(words) <= 12 and all(THUMB_LABEL_WORD_RE.fullmatch(w) for w in words) and not _main_clause_verb(clause):
+            return True
+    return False
+THUMB_OPENING_RE = re.compile(
+    r"\s*(?:[^\w\s]\s*)*(?:(?:the|a|an|this|one)\s+)?(?:(?:cinematic|vertical|9:16|premium|dark|horror)\s+)*"
+    r"(?:(?:final|finished|baked|v6\.1|episode)\s+(?:youtube\s+)?|youtube\s+)(?:shorts\s+)?(?:horror\s+)?thumbnail\b",
+    re.I)
+THUMB_LABEL_END_RE = re.compile(r"\s*(?:[:,(.\-–—|·*]|$)|\s+(?:for|poster|image|design)\b", re.I)
+THUMB_LABEL_LINK_RE = re.compile(r"\s+(?:of|showing|featuring|with)\b", re.I)
+# Finite verbs of a scene sentence: "Final YouTube thumbnail of her channel shows a ghost" describes the scene.
+SCENE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|shows?|showed|glows?|glowed|hangs?|hung|appears?|appeared|flickers?|sits?|sat|"
+    r"stands?|stood|lies|lay|looks?|looked|stares?|stared|sees?|saw|holds?|held|watch(?:es|ed)|scrolls?|scrolled|"
+    r"glances?|glanced|points?|pointed|reads?|opens?|opened|finds?|found|posted|pins?|pinned|peels?|tears?|tore|lights?|"
+    r"lit|shines?|shone|fades?|faded|falls?|fell|moves?|moved|walks?|walked|runs?|ran|plays?|played|loads?|loaded|"
+    r"pops?|popped|fills?|filled|says?|said|flashes|flashed|blinks?|blinked)\b", re.I)
+
+
+def _thumb_opening(prompt):
+    """The prompt opens with a thumbnail label: "Final YouTube thumbnail: ...", "Final thumbnail - ...", "A cinematic
+    YouTube Shorts thumbnail of Riya screaming ...". "The final thumbnail she posted glows ..." opens a scene."""
+    m = THUMB_OPENING_RE.match(prompt)
+    if not m:
+        return False
+    rest = prompt[m.end():]
+    if THUMB_LABEL_END_RE.match(rest):
+        return True
+    link = THUMB_LABEL_LINK_RE.match(rest)
+    return bool(link) and not _main_clause_verb(re.split(r"[.;!?\n]", rest[link.end():], maxsplit=1)[0])
+# A thumbnail instruction: "Generate the final YouTube thumbnail", "Render a finished episode cover", "Render the final
+# cinematic poster ...". A bare cover or poster needs a thumbnail qualifier: "Make the cover slide off the well" and
+# "Draw a poster of the missing girl" describe the scene.
+_THUMB_ADJ = (r"final|finished|complete|completed|episode|youtube|shorts|baked|v6\.1|cinematic|horror|official|single|"
+              r"vertical|wo\s+gali|9:16|1080x1920")
+_THUMB_QUALIFIER = r"final|finished|complete|completed|episode|youtube|shorts|baked|v6\.1|official|wo\s+gali"
+THUMB_INSTRUCTION_RE = re.compile(
+    r"(?:^\s*|[.;:!?]\s+|\n\s*)(?:please\s+)?(?:now\s+)?(?:generate|create|render|make|produce|design|build|draw|compose|"
+    r"paint|illustrate)\s+(?:(?:the|a|an|this|one|our|your)\s+)?"
+    rf"(?:(?:(?:{_THUMB_ADJ})\s+)*thumbnail|(?:(?:{_THUMB_ADJ})\s+)*(?:{_THUMB_QUALIFIER})\s+(?:(?:{_THUMB_ADJ})\s+)*"
+    rf"(?:cover|poster)|(?:(?:{_THUMB_ADJ})\s+)*(?:cover|poster)(?:\s+(?:image|art|design))?\s+for\s+"
+    r"(?:(?:this|the)\s+(?:episode|video|short)s?|(?:ep|episode)\s*\d+))(?![\w-])", re.I)
+PROTAGONIST_WORD_RE = re.compile(r"\b(?:the\s+)?(?:protagonist|main character|lead character|hero|heroine)\b", re.I)
+DESIGN_MENTION_RE = re.compile(r"\b(design)\s+([a-z])\b", re.I)
+# "Design" used as the verb: at the start of a sentence or clause, or after "to", "please", "then" ...
+DESIGN_VERB_POSITION_RE = re.compile(
+    r"(?:^|[.;:!?\n(\[]|\b(?:to|please|now|then|and|also|first|next|just|simply))[\s*_\"'“‘]*$", re.I)
+# Words that cannot follow the article "a": after them, "a" is the design letter ("Design a and design b").
+DESIGN_LETTER_FOLLOWER_RE = re.compile(
+    r"\s+(?:and|or|nor|not|but|is|are|was|were|only|instead|rather|with|without|please|for|in|from|as|vs)(?![\w-])", re.I)
+# "Design a layout." names the design's layout; "Design a layout where Riya screams ..." is the verb and the article.
+DESIGN_REFERENCE_NOUN_RE = re.compile(
+    r"\s+(?:layout|composition|template|style|format|reference|rotation)\s*(?:[.,;:!?)\]]|$)", re.I)
+
+
+def _design_mentions(text, defined=("A", "B", "C")):
+    """[(start, end, LETTER)] for every 'Design A/B/C' mention in any letter case ('Design b', 'design c', 'DESIGN A').
+    The letter is normalized to upper case. 'Design D' written with capitals is kept so that an undefined design is
+    reported; a lowercase letter counts only for a defined design. A lowercase 'a' after the verb 'design' and before
+    a word is the article: 'Design a YouTube thumbnail ...', 'Design a poster ...', 'to design a 9:16 cover'."""
+    out = []
+    for m in DESIGN_MENTION_RE.finditer(text):
+        word, letter = m[1], m[2]
+        upper = letter.upper()
+        if not (letter.isupper() and word[0].isupper()) and upper not in defined:
+            continue
+        if letter == "a" and re.match(r"\s+[\w\"'“‘]", text[m.end():m.end() + 2]) and \
+                not DESIGN_LETTER_FOLLOWER_RE.match(text, m.end()) and \
+                not DESIGN_REFERENCE_NOUN_RE.match(text, m.end()) and \
+                DESIGN_VERB_POSITION_RE.search(text[max(0, m.start() - 24):m.start()]):
+            continue
+        out.append((m.start(), m.end(), upper))
+    return out
+
+
 GHOST_ALIAS_LINE_RE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?[ \t]*WO[ \t_-]*GALI[ \t]+GHOST[ \t]+ALIAS(?:ES)?[ \t]*(?:\*\*)?[ \t]*[:=]"
     r"[ \t]*(?:\*\*)?(?P<aliases>[^\n]+?)[ \t]*(?:\*\*)?[ \t]*$", re.I | re.M)
@@ -850,6 +985,7 @@ class RefPlan:
         self.design_reason = ""
         self.has_visible_ghost = self.furious = self.is_first_ghost = False
         self.sighting = None
+        self.geometry = None                  # approved output geometry (set by plan_episode)
 
     @property
     def deps(self):
@@ -994,7 +1130,7 @@ class EpisodeText:
         self.story = [n for n in sorted(items) if n not in self.thumbs]
         outside = re.sub(r"`[^`]*`", " ", text)
         self.anchor_lines = [(m["handle"].strip(), int(m["n"]), (m["role"] or "").strip()) for m in ANCHOR_LINE_RE.finditer(outside)]
-        self.design_lines = [(m["d"], m["target"].strip()) for m in DESIGN_LINE_RE.finditer(outside)]
+        self.design_lines = [(m["d"].upper(), m["target"].strip()) for m in DESIGN_LINE_RE.finditer(outside)]
         aliases = [a.strip(" .\"'“”") for m in GHOST_ALIAS_LINE_RE.finditer(outside) for a in m["aliases"].split(",")]
         aliases += [str(a) for a in cfg.get("wo_gali_ghost_aliases", [])]
         self.alias_res = [DEFAULT_GHOST_RE] + [_phrase_re(a) for a in aliases if a.strip()]
@@ -1013,10 +1149,21 @@ class EpisodeText:
         return self.rows.get(n, {}).get("header", "")
 
     def is_thumbnail(self, n):
-        # The bold header decides; a prompt counts only when it opens as a thumbnail poster.
-        opening = self.items[n].replace(RULE, "")[:400]
-        return bool(re.search(r"\bthumbnail\b", self.header(n), re.I) or
-                    re.search(r"\bthumbnail\s+(?:poster|archetype)\b|\bposter\s+thumbnail\b", opening, re.I))
+        """The item's production purpose is the episode thumbnail: its heading says so ('Thumbnail', 'Final cover',
+        'Poster'), or the prompt itself instructs one ('Generate the final YouTube thumbnail', 'Render a finished
+        episode cover', 'Baked ... thumbnail poster'). A poster or thumbnail inside a scene ('A movie poster hangs
+        on the wall', 'looks at a thumbnail on his phone') and a negated instruction do not count."""
+        header = self.header(n)
+        if re.search(r"\bthumbnail\b", header, re.I) or \
+                any(THUMB_HEADER_SEGMENT_RE.fullmatch(seg.strip(" *:.-")) for seg in re.split(r"[|·:]", header)):
+            return True
+        prompt = self.items[n].replace(RULE, "")
+        opening = prompt[:400]
+        if _thumb_poster_label(opening) or _thumb_opening(prompt) or THUMB_INSTRUCTION_RE.search(prompt):
+            return True
+        # "Thumbnail: Design B ..." - an explicit thumbnail designation together with a design letter.
+        return bool(_design_mentions(header + " " + prompt) and re.search(
+            r"(?:^|[.;:!?]\s+)(?:the\s+)?(?:final\s+|episode\s+|youtube\s+)?(?:thumbnail|cover)\b\s*[:\-–—]", prompt, re.I))
 
     # ── characters ──────────────────────────────────────────────────
     def _learn_characters(self):
@@ -1105,6 +1252,10 @@ class EpisodeText:
         for char in heads(r"ghost"):
             if not char.main:
                 char.ghost = True
+        # Every introduced person, recurring or not: a thumbnail that asks for "the protagonist" in an episode without
+        # a recurring one uses the first person a story frame introduced.
+        self.introduced = sorted((c for c in chars.values() if not c.ghost and c.intros),
+                                 key=lambda c: min(i[0] for i in c.intros))
         if not any(c.main for c in recurring.values()):
             humans = [c for c in recurring.values() if not c.ghost]
             if humans:
@@ -1333,10 +1484,10 @@ def _poster_requests(text):
 def _design_negations(ep, text):
     """Registry keys of posters the text forbids: negated filenames, rating phrases or Design letters."""
     keys = [key for key, neg in _poster_mentions(text) if neg]
-    for m in re.finditer(r"\b(?:Design|DESIGN)\s+([A-Z])\b", text):
-        target = ep.design_map.get(m[1])
+    for a, b, letter in _design_mentions(text, tuple(ep.design_map)):
+        target = ep.design_map.get(letter)
         kind, value = resolve_token(target) if target else ("error", None)
-        if kind == "asset" and value in POSTER_ASSETS and _neg_use(text, m.start(), m.end()):
+        if kind == "asset" and value in POSTER_ASSETS and _neg_use(text, a, b):
             keys.append(value)
     return list(dict.fromkeys(keys))
 
@@ -1815,6 +1966,17 @@ def _route(ep, n, reg):
         r.add("character", image=anchor, role=f"CHARACTER ({who})",
               use=CHARACTER_USE["CHARACTER"].format(who=f"the person described as '{who}'"),
               evidence=f"{words} words of verbatim description first seen in IMG-{anchor:02d}")
+    if thumb and not any(g in ("protagonist", "supporting", "character") for g, _ in r.items) and any(
+            not _negated(prompt, w.start(), w.end()) for w in PROTAGONIST_WORD_RE.finditer(prompt)):
+        # "Show the protagonist." names the main character without a handle, segment or shared description;
+        # without a recurring protagonist the first person a story frame introduced is meant.
+        mains = [c for c in ep.characters.values() if c.main and not c.ghost] or ep.introduced[:1]
+        if len(mains) == 1:
+            m, why = mains[0].anchor(n, set(ep.story))
+            if m is not None:
+                r.add("protagonist", image=m, role=f"MAIN CHARACTER ({mains[0].label})",
+                      use=CHARACTER_USE["MAIN CHARACTER"].format(who=mains[0].label),
+                      evidence=f"the thumbnail asks for the protagonist ({mains[0].label}); {why}")
     if env_votes:
         # One environment anchor: an image already attached that shows the setting, else the best source.
         held = [ref.image for _, ref in r.items if ref.image is not None and env_cover[ref.image]]
@@ -1888,7 +2050,7 @@ def _design(ep, n, episode):
     """(registry key or None, design letter, reason, problem) for a thumbnail item."""
     text = ep.header(n) + " " + ep.items[n]
     requested = list(_poster_requests(text))
-    letters = [m[1] for m in re.finditer(r"\b(?:Design|DESIGN)\s+([A-Z])\b", text) if not _neg_use(text, m.start(), m.end())]
+    letters = [letter for a, b, letter in _design_mentions(text, tuple(ep.design_map)) if not _neg_use(text, a, b)]
     for letter in dict.fromkeys(letters):
         target = ep.design_map.get(letter)
         if target is None:
@@ -2293,6 +2455,7 @@ def plan_episode(items, details, cfg, episode=None, slug=None):
         plan = plan_item(ep, n, reg, episode)
         plan.is_first_ghost = n == first_after
         plan.sighting = reg.sightings[n].get(primary.key) if primary is not None else None
+        plan.geometry = output_geometry(items[n], ep.header(n))
         plans[n] = plan
         reg.record(n, plan)
     return plans, ep
@@ -2985,14 +3148,30 @@ ROUTING_SCHEMA = """Routing record, one JSON object per image (dry run: --routin
   total_uploads         int
   expected_output_count int    always 1
   dependencies          [str]  earlier images this one needs
-  status                str    READY | PENDING | COMPLETED | BLOCKED
+  status                str    READY | PENDING | COMPLETED | PROVISIONAL | KEPT | STALE | CORRUPT | DUPLICATE |
+                               MISSING-REF | UNRESOLVED | BLOCKED
   blocked               [str]  reasons, when BLOCKED
   notes                 [str]
   injected_prefix       str    the exact instruction text placed before the verbatim prompt
 Roles: PROTAGONIST_IDENTITY, SUPPORTING_CHARACTER_IDENTITY, CHARACTER_IDENTITY, EPISODE_GHOST_IDENTITY,
 EPISODE_GHOST_WARDROBE, PARTIAL_GHOST_REFERENCE, CANONICAL_GHOST_IDENTITY, FURIOUS_ANATOMY_REFERENCE,
 ATTACK_EXPRESSION_ONLY, GHOST_BODY_PROPORTIONS, ENVIRONMENT_CONTINUITY, PREVIOUS_SCENE_CONTINUITY,
-EPISODE_STYLE_BASE, THUMBNAIL_COMPOSITION, OWNER_ASSIGNED."""
+EPISODE_STYLE_BASE, THUMBNAIL_COMPOSITION, OWNER_ASSIGNED.
+The live state file also keeps, per image:
+  completed[IMG-NN]     {file, sha256, size, dims, saved, baseline generated|adopted|owner, inputs:
+                         {agent_version, scene_prompt, scene_prompt_sha256, message_sha256,
+                          references [{id, sha256}], dependencies, thumbnail_design, thumbnail_text_mode,
+                          thumbnail_text_sha256, geometry}}  compared before an existing image is kept
+  outdated[IMG-NN]      the record of an image that will be generated again (STALE, CORRUPT, ...); a record
+                         without V11.20 inputs also keeps legacy_routing (its V11.19 routing record) and
+                         stale_sha256 / stale_reasons (the verdict, valid while the file is unchanged)
+  transactions[IMG-NN]  {state SUBMITTING|UNCERTAIN|ACKNOWLEDGED|RESULT_PENDING|RESULT_AVAILABLE|DOWNLOAD_PENDING|
+                         UNRESOLVED|OUTPUT_REJECTED|REFUSED, submitted, updated, tab, detail, prior_sha256,
+                         result_sha256}: an accepted prompt without a saved image (REFUSED: a refused thumbnail);
+                         never sent again unless the owner runs --resubmit EP:IMG. prior_sha256 is the file that
+                         was there before the Send ("none" if there was none); result_sha256 is the validated
+                         download, written just before it is saved
+A state file that exists but cannot be read or parsed stops the dry run, the preflight and the live run."""
 FOLDER1_SHORT = {"ghost_silent": "G01", "ghost_furious": "G02", "ghost_full_body": "G03",
                  "poster_98": "DESIGN A", "poster_95": "DESIGN B", "poster_download_1": "DESIGN C"}
 
@@ -3007,14 +3186,27 @@ def asset_file(key, statuses=None):
     return status.name if status is not None and status.ok else REFERENCE_ASSETS[key]
 
 
-def plan_status(plan, done, blocks, statuses=None):
-    """(status, missing permanent assets) for the manifest."""
-    if plan.n in done:
+def plan_status(plan, done, blocks, statuses=None, audit=None):
+    """(status, missing permanent assets) for the manifest: COMPLETED (verified), PROVISIONAL (completed, deep
+    validation unavailable), KEPT (kept unchanged although it differs from the current requirement), UNRESOLVED
+    (earlier submission without a saved result), BLOCKED (routing problem or an unusable owner image), MISSING-REF
+    (permanent reference unavailable), STALE / CORRUPT / DUPLICATE (the existing file will be generated again), READY
+    (new, dependencies saved) or PENDING (waiting for dependencies)."""
+    a = (audit or {}).get(plan.n)
+    if a is not None and a.done:
+        return a.state, []
+    if a is None and plan.n in done:
         return "COMPLETED", []
+    if a is not None and a.state in ("UNRESOLVED", "BLOCKED"):
+        return a.state, []
     missing = [f"{asset_file(k, statuses)}: {statuses[k].reason}" for k in plan.assets
                if statuses is not None and k in statuses and not statuses[k].ok]
-    if plan.n in blocks or missing:
-        return "BLOCKED", missing
+    if missing:
+        return "MISSING-REF", missing
+    if plan.n in blocks:
+        return "BLOCKED", []
+    if a is not None and a.state in ("STALE", "CORRUPT", "DUPLICATE"):
+        return a.state, []
     if all(d in done for d in plan.deps):
         return "READY", []
     return "PENDING", []
@@ -3047,13 +3239,13 @@ def routing_record(plan, ep, prompt, status="PENDING", statuses=None):
     }
 
 
-def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout=""):
-    """The readable pre-run routing table plus aliases, anchors and summary."""
+def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout="", audit=None):
+    """The readable pre-run routing table plus aliases, anchors, inventory findings and summary."""
     head = ("IMAGE ID", "SCENE CATEGORY", "FOLDER 1 FILES", "FOLDER 2 FILES", "TOTAL UPLOADS", "RULE TRIGGERED",
             "THUMBNAIL TEXT MODE", "STATUS")
     rows, missing_all, used_f1, f2_count = [], [], [], 0
     for n, plan in sorted(plans.items()):
-        status, missing = plan_status(plan, done, blocks, statuses)
+        status, missing = plan_status(plan, done, blocks, statuses, audit)
         missing_all += [f"IMG-{n:02d}: {m}" for m in missing]
         f1 = [FOLDER1_SHORT[r.asset] for r in plan.refs if r.asset]
         used_f1 += [r.asset for r in plan.refs if r.asset]
@@ -3094,6 +3286,9 @@ def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout=""):
         anchors.append(f"{e.label} ({kind}): " + ", ".join(bits))
     if anchors:
         out.append("Anchors: " + " | ".join(anchors))
+    for n, a in sorted((audit or {}).items()):
+        if a.state not in ("COMPLETED", "MISSING") or a.notes:
+            out.append(f"Inventory IMG-{n:02d} {a.state}: " + "; ".join(a.reasons + a.notes))
     designs = [f"IMG-{n:02d} Design {p.design} = {asset_file(p.poster, statuses)} ({p.design_reason})"
                for n, p in sorted(plans.items()) if p.thumbnail and p.poster]
     ready = sum(1 for k in REFERENCE_ASSETS if statuses is not None and statuses[k].ok)
@@ -3163,45 +3358,16 @@ def atomic(path, data, *, expected=...):
             tmp.unlink(missing_ok=True)
 
 
-def inventory(folder, items, *, report=False):
-    """Return hashes of unique, valid PNGs and exact targets that still need work."""
-    seen, pending = {}, {}
-    for n in sorted(items):
-        dst = output(folder, n)
-        stamp = fingerprint(dst)
-        if stamp is None or not valid(dst):
-            pending[n] = stamp
-            if report and stamp is not None:
-                log(f"Invalid PNG: {dst.name}. Will preserve before replacement.")
-            if report and stamp is None:
-                for alternate in folder.glob(f"IMG_{n:02}*.png"):
-                    if re.match(fr"IMG_{n:02}(?!\d)", alternate.name, re.I):
-                        log(f"Ignoring noncanonical file {alternate.name}. Expected {dst.name}")
-            continue
-        dh = dhash_bits(dst)
-        if dh is None or fingerprint(dst) != stamp:
-            raise OSError(f"PNG changed or could not be hashed: {dst}")
-        other = next((i for i, prior in seen.items() if hamming(dh, prior) <= DHASH_DUP_MAX_BITS), None)
-        if other is not None:
-            pending[n] = stamp
-            if report:
-                log(f"Duplicate match IMG-{n:02} vs IMG-{other:02}. Keeping earlier number and backing up "
-                    f"{dst.name} before replacement.")
-        else:
-            seen[n] = dh
-    if report and seen:
-        log(f"{folder.name}: verified, skipping " + ", ".join(f"IMG-{n:02}" for n in seen))
-    return seen, pending
-
-
 def decode(data):
     """Validate only. Never transform or re-save the downloaded file."""
     from PIL import Image
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError(f"Download has no original PNG signature ({len(data)} bytes)")
+        head = image_header(data)
+        kind = f"{head[0]} data" if not isinstance(head, str) else "no PNG signature"
+        raise ValueError(f"{kind}, expected an original PNG ({len(data)} bytes). No conversion performed.")
     with Image.open(io.BytesIO(data)) as im:
         if im.format != "PNG":
-            raise ValueError(f"Official download returned {im.format}, expected original PNG. No conversion performed.")
+            raise ValueError(f"{im.format} data, expected an original PNG. No conversion performed.")
         if getattr(im, "n_frames", 1) != 1:
             raise ValueError("Multiple frames")
         if not data.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"):
@@ -3210,11 +3376,79 @@ def decode(data):
     with Image.open(io.BytesIO(data)) as im:
         im.load()
         w, h = im.size
-        if min(w, h) < MIN_IMAGE_SIDE or h <= w:
-            raise ValueError(f"Expected portrait, minimum side 512, got {w}x{h}")
+        if min(w, h) < MIN_IMAGE_SIDE:
+            raise ValueError(f"Expected a minimum side of {MIN_IMAGE_SIDE}, got {w}x{h}")
     if len(data) <= 50 * 1024:
         raise ValueError("PNG must exceed 50 KiB")
+    # Technical validity only. Production geometry (9:16 by default) is checked by geometry_check().
     return data, w, h
+
+
+# ── generated-output geometry (never applied to the Folder 1 permanent references) ─────────────
+GEOMETRY_TOLERANCE = 0.01
+# A size may end a sentence ("one vertical 9:16 image at 1024x1792."); "1024x1792.5" is not a size.
+SIZE_IN_PROMPT_RE = re.compile(r"(?<![\d.])([1-9][0-9]{2,3})\s*[x×]\s*([1-9][0-9]{2,3})(?!\d|\.\d)")
+EXACT_SIZE_RE = re.compile(
+    r"\b(?:exactly|precisely|must be|only)\s+(?:at\s+)?([1-9][0-9]{2,3})\s*[x×]\s*([1-9][0-9]{2,3})\b|"
+    r"(?<![\d.])([1-9][0-9]{2,3})\s*[x×]\s*([1-9][0-9]{2,3})\s*(?:pixels?\s+|px\s+)?(?:only|exactly)\b", re.I)
+RATIO_IN_PROMPT_RE = re.compile(
+    r"\b([1-9][0-9]?)\s*:\s*([1-9][0-9]?)\s+(?:true\s+)?(?:vertical|portrait)\b|"
+    r"\b(?:vertical|portrait)\s+([1-9][0-9]?)\s*:\s*([1-9][0-9]?)\b", re.I)
+KNOWN_RATIOS = ((9, 16), (4, 7), (3, 5), (5, 8), (2, 3), (3, 4), (4, 5), (1, 1), (5, 4), (4, 3), (3, 2), (16, 9))
+
+
+class Geometry:
+    """Approved geometry of one generated image: aspect ratios from the prompt (default vertical 9:16), pixel sizes
+    the prompt names (approved alternatives such as 1024x1792) and, when the prompt demands it, exact sizes only."""
+
+    def __init__(self, ratios, sizes, exact):
+        self.ratios, self.sizes, self.exact = ratios, sizes, exact
+
+    @property
+    def label(self):
+        if self.exact:
+            return "exactly " + " or ".join(f"{w}x{h}" for w, h in self.exact)
+        text = "vertical " + " or ".join(f"{w}:{h}" for w, h in self.ratios)
+        return text + (" (or " + ", ".join(f"{w}x{h}" for w, h in self.sizes) + ")" if self.sizes else "")
+
+
+def output_geometry(prompt, header=""):
+    """The approved geometry of one image. Portrait sizes named in its blueprint heading ('IMG-17 (... Thumbnail ·
+    1024x1792 · ...)') are approved alternatives too; exact mode and aspect ratios come from the prompt only."""
+    sizes = list(dict.fromkeys((int(m[1]), int(m[2])) for m in SIZE_IN_PROMPT_RE.finditer(prompt + "\n" + (header or ""))
+                               if int(m[2]) > int(m[1])))
+    exact = list(dict.fromkeys((int(m[1] or m[3]), int(m[2] or m[4])) for m in EXACT_SIZE_RE.finditer(prompt)
+                               if int(m[2] or m[4]) > int(m[1] or m[3])))
+    ratios = list(dict.fromkeys((int(m[1] or m[3]), int(m[2] or m[4])) for m in RATIO_IN_PROMPT_RE.finditer(prompt)
+                                if int(m[2] or m[4]) > int(m[1] or m[3])))
+    return Geometry(ratios or [(9, 16)], sizes, exact)
+
+
+def ratio_name(w, h):
+    for rw, rh in KNOWN_RATIOS:
+        if abs((w / h) / (rw / rh) - 1) <= GEOMETRY_TOLERANCE:
+            return f"{rw}:{rh}"
+    g = math.gcd(w, h)
+    return f"{w // g}:{h // g}"
+
+
+def geometry_check(w, h, geo):
+    """'' when a generated output of w x h meets the approved geometry, else the precise mismatch."""
+    if geo.exact:
+        return "" if (w, h) in geo.exact else f"{w}x{h} ({ratio_name(w, h)}) is not the required {geo.label}"
+    if (w, h) in geo.sizes:
+        return ""
+    if h <= w:
+        return (f"{w}x{h} is {'square' if w == h else 'landscape'} ({ratio_name(w, h)}); a {geo.label} image is "
+                "required")
+    if any(abs((w / h) / (rw / rh) - 1) <= GEOMETRY_TOLERANCE for rw, rh in geo.ratios + geo.sizes):
+        return ""
+    return f"{w}x{h} is {ratio_name(w, h)}, not the required {geo.label}"
+
+
+def plan_geometry(plan, prompt):
+    """The geometry plan_episode() derived from the prompt and its heading; the prompt alone without a plan."""
+    return getattr(plan, "geometry", None) or output_geometry(prompt)
 
 
 def valid(path):
@@ -3632,8 +3866,16 @@ DOM = r"""function inspectComposer(a) {
    status.userId=id;
    status.notice=alerts+'\n'+replies.map(e=>e.innerText).join('\n');
    const multi='[data-testid*=multigen i],[data-testid*=paragen i]';
-   if(stop||dialogs.length||replies.some(e=>e.matches(progress)||visible(progress,e).length||
-      /creating image|generating image|image creation in progress/i.test(e.innerText)))return status;
+   // progress: the reply is still being produced - a progress element, a standalone status line ("Creating image",
+   // "Thinking") or the singular label "creating image" / "generating image". Finished answers such as "I can't help
+   // with creating images ..." or "You're generating images too quickly" are not progress.
+   const statusLine=/^\W*(?:(?:creating|generating|making|rendering|drawing|editing|preparing)\s+(?:(?:an?|the|your|one)\s+)?(?:new\s+)?image|image creation in progress|thinking|working on (?:it|your (?:image|request))|getting started|almost (?:done|there))\W*$/im;
+   const busyElement=replies.some(e=>e.matches(progress)||visible(progress,e).length);
+   status.progress=busyElement||replies.some(e=>statusLine.test(e.innerText)||
+      /\b(?:creating|generating) image\b|image creation in progress/i.test(e.innerText));
+   // Image detection keeps its earlier condition; the flag above is only reported.
+   if(stop||dialogs.length||busyElement||
+      replies.some(e=>/creating image|generating image|image creation in progress/i.test(e.innerText)))return status;
    if(replies.some(e=>e.matches(multi)||visible(multi,e).length)||images.some(im=>im.closest(multi)))
       return fail('Multiple variations offered');
    if(images.length>1)return fail('Multiple result images');
@@ -4138,6 +4380,117 @@ class Paused(RuntimeError):
     """A shared cooldown interrupted composition before Send."""
 
 
+class Refused(RuntimeError):
+    """ChatGPT answered the turn with a refusal and no image: a clearly rejected request."""
+
+
+class ChatError(RuntimeError):
+    """ChatGPT showed an error notice. After a Send it is not proof of rejection: the turn is still awaited."""
+
+
+class SubmittedUnresolved(RuntimeError):
+    """The prompt was accepted, or may have been, and no validated image was saved. Never resent automatically."""
+
+
+class OutputRejected(SubmittedUnresolved):
+    """The downloaded image of an accepted prompt failed validation. Its bytes are kept; nothing is resent."""
+
+
+# Generation transaction of one IMG item. Every state after NOT_SUBMITTED means ChatGPT may have accepted the
+# prompt, so the agent may only recover that same turn; it never creates a second request for it. REFUSED is a
+# thumbnail that ChatGPT refused: thumbnails are one-shot, so it waits for the owner as well.
+TXN_STATES = ("NOT_SUBMITTED", "SUBMITTING", "UNCERTAIN", "ACKNOWLEDGED", "RESULT_PENDING", "RESULT_AVAILABLE",
+              "DOWNLOAD_PENDING", "SAVED", "UNRESOLVED", "OUTPUT_REJECTED", "REFUSED")
+SUBMITTED_STATES = ("SUBMITTING", "UNCERTAIN", "ACKNOWLEDGED", "RESULT_PENDING", "RESULT_AVAILABLE",
+                    "DOWNLOAD_PENDING", "UNRESOLVED", "OUTPUT_REJECTED", "REFUSED")
+RESULT_RECOVERY_ROUNDS = 2
+RESULT_POLL_SEC = 1            # result inspection interval
+RESULT_STABLE_SEC = 4          # a result card must stay the same this long before Download
+REJECTION_STABLE_SEC = 15      # a finished turn must answer with only a refusal or limit this long to count as rejected
+REJECTED_DIR = "_wg_rejected"
+
+
+class GenerationLog:
+    """Per-episode generation transactions, persisted in the routing state file at every transition so that a
+    restart can never send an accepted prompt again. Resolved (saved or clearly rejected) items are removed."""
+
+    def __init__(self, folder, existing=None, persist=True):
+        self.folder, self.persist_enabled = folder, persist
+        self.items: Dict[str, Dict] = {k: dict(v) for k, v in (existing or {}).items() if isinstance(v, dict)}
+        # episode() sets writer(transactions) to write the complete state (records included) in one file write, so a
+        # transaction is never removed without the completion record that replaces it.
+        self.writer = None
+
+    def state(self, n):
+        return (self.items.get(f"IMG-{n:02d}") or {}).get("state", "NOT_SUBMITTED")
+
+    def submitted(self, n):
+        return self.state(n) in SUBMITTED_STATES
+
+    def set(self, n, state, **info):
+        """SUBMITTING is written to disk before memory changes: if that write fails the click never happens and the
+        item stays unsubmitted. Every later transition changes memory first; a failed write is logged and the file
+        keeps the earlier state, which is always at least as strict (it never allows a resend)."""
+        key, now = f"IMG-{n:02d}", datetime.now().isoformat(timespec="seconds")
+        items = {k: dict(v) for k, v in self.items.items()}
+        if state in ("NOT_SUBMITTED", "SAVED"):
+            if items.pop(key, None) is None and state == "NOT_SUBMITTED":
+                return
+        else:
+            rec = items.setdefault(key, {})
+            if state == "SUBMITTING":
+                rec.clear()
+                rec["submitted"] = now
+            rec.update(state=state, updated=now, **{k: v for k, v in info.items() if v not in (None, "")})
+        previous, self.items = self.items, items
+        if state == "SUBMITTING":
+            try:
+                self.persist()
+            except BaseException:
+                self.items = previous
+                raise
+            return
+        try:
+            self.persist()
+        except (OSError, ValueError) as exc:
+            log(f"IMG-{n:02d}: generation state {state} not written to {ROUTING_STATE_FILE} ({short_err(exc)}); "
+                "the file keeps the previous state, which never allows a resend")
+
+    def note(self, n, **info):
+        """Add facts to the open transaction of IMG-n without a state change (written like a transition)."""
+        key = f"IMG-{n:02d}"
+        if key not in self.items:
+            return
+        items = {k: dict(v) for k, v in self.items.items()}
+        items[key].update({k: v for k, v in info.items() if v not in (None, "")})
+        self.items = items
+        try:
+            self.persist()
+        except (OSError, ValueError) as exc:
+            log(f"IMG-{n:02d}: transaction details not written to {ROUTING_STATE_FILE} ({short_err(exc)})")
+
+    def persist(self):
+        if not self.persist_enabled or not self.folder.is_dir():
+            return
+        if self.writer is not None:
+            self.writer(dict(self.items))
+            return
+        state = load_routing_state(self.folder) or {"version": VERSION}
+        state["transactions"] = dict(self.items)
+        state["updated"] = datetime.now().isoformat(timespec="seconds")
+        atomic(self.folder / ROUTING_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def preserve_rejected(folder, n, data, reason):
+    """Keep a rejected download unchanged in _wg_rejected/ (never under the output name, never deleted)."""
+    target = folder / REJECTED_DIR
+    target.mkdir(exist_ok=True)
+    tag = re.sub(r"[^A-Za-z0-9]+", "_", reason)[:40].strip("_") or "rejected"
+    path = target / f"{output(folder, n).stem}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__{tag}.png"
+    atomic(path, data, expected=None)
+    return path
+
+
 class ComposerError(RuntimeError):
     """The page script refused an operation before any click. Nothing was sent."""
 
@@ -4219,6 +4572,9 @@ class Slot:
         # Learned on this tab: one multi-file selection lost files or could not prove their order.
         self.force_incremental = False
         self.staged_upload = False
+        # Generation transaction hook: mark(state, detail="") records SUBMITTING right before the click,
+        # ACKNOWLEDGED after it and every later state, so an accepted prompt is never sent twice.
+        self.mark = lambda state, detail="": None
         self.reset()
 
     def reset(self):
@@ -4233,6 +4589,7 @@ class Slot:
         self.ref_bindings: Optional[List[Dict[str, str]]] = None
         self.ref_digests: Optional[List[Optional[str]]] = None   # preview bytes per slot at verification
         self.ref = self.resync = self.preloaded = self.bound = False
+        self.result_seen = False              # the current turn has shown its image: it can no longer be "rejected"
         self.candidate = ""
         self.candidate_since = 0.0
 
@@ -4301,14 +4658,26 @@ class Slot:
                 self.user_id = state.get("userId") or self.user_id
         notice = state.get("notice", "")
         dialog_text = state.get("dialogText", "")
-        if RATE_LIMIT_DIALOG_RE.search(dialog_text):
-            raise Limited(dialog_text)
-        if RATE_LIMIT_RE.search(notice):
-            raise Limited(notice)
+        for text, rx in ((dialog_text, RATE_LIMIT_DIALOG_RE), (notice, RATE_LIMIT_RE)):
+            if rx.search(text):
+                exc = Limited(text)
+                exc.state = state            # the turn may already show an image: never treat that as rejected
+                raise exc
         if TOO_LONG_RE.search(notice) or TOO_LONG_RE.search(dialog_text):
             raise ConversationTooLong(snippet(notice or dialog_text))
-        if any(rx.search(notice) for rx in (ERROR_RE, REFUSAL_RE)):
-            raise RuntimeError(snippet(notice))
+        # A refusal or error notice beside an image of the bound turn is not a failed turn, and reply text of a turn
+        # still in progress ("I can't create the blood ..., here is a toned-down version - creating image") is not
+        # a refusal yet.
+        if not (after and state.get("images")):
+            if REFUSAL_RE.search(notice) and not (after and (state.get("stop") or state.get("progress") or
+                                                             busy_status(notice))):
+                exc = Refused(snippet(notice))
+                exc.state = state
+                raise exc
+            if ERROR_RE.search(notice):
+                exc = ChatError(snippet(notice))
+                exc.state = state
+                raise exc
         return state
 
     async def fresh(self):
@@ -4806,22 +5175,30 @@ class Slot:
                         await self.foreground(bound)
                         if self.cooldown.remaining() or not self.cooldown.resumed.is_set():
                             raise Paused("Cooldown started before Send")
+                        # Persisted before the click: if anything stops now, a restart never resends blindly.
+                        self.mark("SUBMITTING")
                         try:
                             check = await self.inspect("send", **binding)
                             if check.get("locatorSend"):
                                 await self.click_primary(bound, binding["pasteId"])
                                 check = {"clicked": True}
                         except (Limited, ConversationTooLong, SameChat, Paused, ReferenceRejected):
+                            self.mark("NOT_SUBMITTED")          # raised by the check before any click
                             raise
                         except ComposerError as exc:
                             # Returned by the page script before its click: certainly not sent.
+                            self.mark("NOT_SUBMITTED")
                             raise RuntimeError(f"{self.name}: Send refused before clicking, nothing sent. {exc}") from exc
                         except Exception as exc:
+                            self.mark("UNCERTAIN", f"no Send acknowledgement: {short_err(exc)}")
                             raise UncertainSend(f"{self.name}: no Send acknowledgement. {exc}") from exc
+                        if not check.get("clicked"):
+                            self.mark("NOT_SUBMITTED")
                         if check.get("clicked"):
                             self.count += 1
                             self.turn = binding["pasteId"]
                             self.bound, self.user_id = False, ""
+                            self.mark("ACKNOWLEDGED")
                             log(f"{self.name}: sent once, verified {len(self.text)} characters via {st['source']}")
                             # The first user bubble and conversation must agree before
                             # the other tab can acquire this conversation id.
@@ -4830,6 +5207,10 @@ class Slot:
                                 while time.monotonic() < until and not self.cid:
                                     try:
                                         await self.inspect(after=True)
+                                    except (Limited, Refused, ChatError):
+                                        # The answer is judged by collect(); only the conversation id is awaited
+                                        # here (inspect locks it before it reports the notice).
+                                        pass
                                     except Exception as exc:
                                         if not transient_navigation(exc):
                                             raise
@@ -4905,8 +5286,12 @@ class Slot:
                         await page.evaluate("() => window.__wgDisarm?.()")
 
             try:
-                # Reacquire the current card after other-tab activity or virtualization.
-                current = await self.inspect(after=True)
+                # Reacquire the current card after other-tab activity or virtualization. A notice beside the
+                # finished image (for example a limit banner) does not stop the download of that image.
+                try:
+                    current = await self.inspect(after=True)
+                except (Limited, Refused, ChatError) as exc:
+                    current = getattr(exc, "state", None) or {}
                 if current.get("key") != key:
                     raise ResultChanged("The card changed before hover")
                 target = page.locator(f'[data-wg-result="{key}"]')
@@ -4980,16 +5365,55 @@ class Slot:
         self.text = message(n, prompt, plan)
         listing = "; ".join(f"{i}. {r.name} [{', '.join(r.roles) or r.source}]" for i, r in enumerate(refs, 1))
         log(f"{self.name}: IMG-{n:02} generating with {len(refs)} reference(s)" + (f": {listing}" if refs else ""))
+        self.result_seen = False
         await self.send(refs, epoch)
         self.assert_epoch(epoch)
+        return await self.collect(n, folder, epoch)
+
+    async def recover(self, n, folder, epoch=None):
+        """Return to the conversation of the already submitted turn and collect its result. Never sends."""
+        if epoch is None:
+            epoch = self.switches
+        if not self.count:
+            raise SubmittedUnresolved(f"{self.name}: this tab holds no submitted turn to recover (restarted chat or "
+                                      "ChatGPT ID switch)")
+        if self.cid:
+            async with self.transaction(epoch):
+                self.resync = True
+                await self.restore()
+        elif self.page.is_closed():
+            raise SubmittedUnresolved(f"{self.name}: the tab closed before the first conversation of the submitted "
+                                      "turn was confirmed")
+        # Without a locked conversation id (a fast answer to the first turn of a new chat) the same tab is read in
+        # place: collect() locks the id from the matched turn exactly as after the Send.
+        return await self.collect(n, folder, epoch)
+
+    async def collect(self, n, folder, epoch=None):
+        """Wait for and download the result of the turn this tab already submitted. Never sends. Only a finished,
+        matched turn that never showed an image and keeps answering with a refusal or a rate limit is a rejected
+        request (REFUSED / NOT_SUBMITTED, exc.rejected_turn); anything else leaves the transaction submitted, so the
+        caller may only recover this same turn."""
+        if epoch is None:
+            epoch = self.switches
+        self.mark("RESULT_AVAILABLE" if self.result_seen else "RESULT_PENDING")
+        try:
+            return await self._collect(n, folder, epoch)
+        except (Limited, Refused) as exc:
+            if getattr(exc, "rejected_turn", False) and not self.result_seen:
+                self.mark("REFUSED" if isinstance(exc, Refused) else "NOT_SUBMITTED", snippet(str(exc), 120))
+            else:
+                exc.rejected_turn = False
+            raise
+
+    async def _collect(self, n, folder, epoch):
         deadline = time.monotonic() + float(self.cfg["generation_timeout_sec"])
         next_log = time.monotonic() + 20
         next_foreground = time.monotonic() + 45
         key, since = None, 0.0
-        stalled_since = None
+        stalled_since = rejected_since = None
         reloads = transient = retries = 0
         while time.monotonic() < deadline:
-            await asyncio.sleep(1)
+            await asyncio.sleep(RESULT_POLL_SEC)
             paused = time.monotonic()
             await self.cooldown.resumed.wait()
             deadline += time.monotonic() - paused
@@ -4997,6 +5421,38 @@ class Slot:
             try:
                 result = await self.inspect(after=True)
                 transient = 0
+                rejected_since = None
+            except (Limited, Refused) as exc:
+                # A rejection only when this very turn, finished and matched, answers with it and has never shown an
+                # image, in every snapshot for REJECTION_STABLE_SEC. A toast, an unmatched snapshot, a reply still in
+                # progress or a turn that already showed its image keeps the wait on the same turn.
+                shown = getattr(exc, "state", None) or {}
+                if shown.get("matched") and shown.get("images") and shown.get("key"):
+                    # The finished image of this turn with a notice beside it: the notice does not stop its download.
+                    result = shown
+                    rejected_since = None
+                elif (self.result_seen or shown.get("images") or not shown.get("matched") or shown.get("stop") or
+                        shown.get("progress") or busy_status(shown.get("notice") or "")):
+                    rejected_since = key = None
+                    if time.monotonic() >= next_log:
+                        log(f"{self.name} IMG-{n:02}: ChatGPT notice while the turn is not finished or already shows "
+                            f"its image ({snippet(str(exc), 80)}); still waiting on the same turn")
+                        next_log = time.monotonic() + 20
+                    continue
+                else:
+                    rejected_since = rejected_since or time.monotonic()
+                    if time.monotonic() - rejected_since >= REJECTION_STABLE_SEC:
+                        exc.rejected_turn = True
+                        raise
+                    key = None
+                    continue
+            except ChatError as exc:
+                # After Send an error notice proves nothing: keep waiting on the same turn until the deadline.
+                if time.monotonic() >= next_log:
+                    log(f"{self.name} IMG-{n:02}: ChatGPT notice after Send ({exc}); still waiting on the same turn")
+                    next_log = time.monotonic() + 20
+                key = None
+                continue
             except Exception as exc:
                 if transient_navigation(exc) and transient < 3:
                     transient += 1
@@ -5010,7 +5466,10 @@ class Slot:
                 stalled_since = stalled_since or now
                 if now - stalled_since >= 45 and reloads < 2:
                     async with self.transaction(epoch):
-                        check = await self.inspect(after=True)
+                        try:
+                            check = await self.inspect(after=True)
+                        except (Limited, Refused, ChatError):
+                            check = {}                 # judged by the next regular snapshot, never by this one
                         if check.get("matched") and not check.get("images") and not check.get("stop"):
                             log(f"{self.name} IMG-{n:02}: stalled, reloading bound chat ({reloads + 1}/2)")
                             await self.page.reload(wait_until="domcontentloaded", timeout=60000)
@@ -5030,10 +5489,16 @@ class Slot:
                     f"stop={result.get('stop', False)} cid={result.get('chat') or '-'} "
                     f"matched={result.get('matched', False)}")
                 next_log = now + 20
+            if result.get("images") and result.get("matched"):
+                self.result_seen = True
             if key != result.get("key"):
                 key, since = result.get("key"), now
-            if key and self.bound and self.cid and now - since >= 4:
+                if key:
+                    self.result_seen = True
+                    self.mark("RESULT_AVAILABLE")
+            if key and self.bound and self.cid and now - since >= RESULT_STABLE_SEC:
                 try:
+                    self.mark("DOWNLOAD_PENDING")
                     return await self.download(result, folder, epoch)
                 except (Limited, SameChat, ConversationTooLong, ViewerStuck, AccountSwitched):
                     raise
@@ -5044,6 +5509,7 @@ class Slot:
                     log(f"{self.name} IMG-{n:02}: retrying Download on the same turn ({exc})")
                     key = None
         if not self.bound:
+            self.mark("UNCERTAIN", "the submitted turn could not be confirmed")
             raise UncertainSend(f"{self.name}: could not confirm the submitted turn. No automatic resend.")
         raise TimeoutError(f"{self.name}: no stable result for turn {self.count} in {self.cid}")
 
@@ -5098,15 +5564,37 @@ def resolve_references(plan, folder, library, seen, stamps):
 
 
 async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False, scan=None, plans=None, library=None,
-                  ep=None, story=None):
+                  ep=None, story=None, resubmit=()):
     if len(pages) != 2 or pages[0] is pages[1] or any(p.context is not context for p in pages):
         raise RuntimeError("Two distinct Brave pages in the same profile are required")
-    seen, pending = scan if scan is not None else await asyncio.to_thread(inventory, folder, items, report=True)
-    if not pending:
-        return
-    if plans is None:
+    if plans is None or ep is None:
         raise RuntimeError(f"{folder.name}: no reference plans")
     library = library or ReferenceLibrary(folder.parent.parent if folder.name.casefold() == IMAGE_SUBDIR else folder.parent)
+    ep_no = ep.episode or 0
+    # Every permanent file, not only those this run uploads: kept images record and compare all their references.
+    statuses = await asyncio.to_thread(library.statuses)
+    # The same audit as the dry run and the preflight: a fully populated folder is still checked against the
+    # current prompts, references, design and geometry before anything is skipped.
+    audit = scan if isinstance(scan, dict) else await asyncio.to_thread(
+        audit_outputs, folder, ep, plans, items, statuses, deep=True, resubmit=resubmit)
+    report_audit(folder, audit)
+    stop = [f"IMG-{n:02d} {a.state}: " + "; ".join(a.reasons) for n, a in sorted(audit.items())
+            if a.state in ("UNRESOLVED", "BLOCKED")]
+    if stop:
+        raise SubmittedUnresolved(f"{folder.name}: nothing sent, earlier work needs the owner first:\n" + "\n".join(stop))
+    seen = {n: a.dh for n, a in audit.items() if a.done}
+    shas = {n: a.sha for n, a in audit.items() if a.done}
+    pending = {n: a.stamp for n, a in sorted(audit.items()) if a.redo}
+    # Transactions of saved images (also of the agent's own interrupted saves, even when now stale) are resolved.
+    resolved = {f"IMG-{m:02d}" for m in list(resubmit) + list(seen) + [m for m, a in audit.items() if a.resolved_txn]}
+    gen = GenerationLog(folder, {k: v for k, v in ((load_routing_state(folder) or {}).get("transactions") or {}).items()
+                                 if k not in resolved})
+    kept = {n for n, a in audit.items() if a.state == "KEPT"}
+    completed, outdated = await asyncio.to_thread(settle_records, folder, ep, story, plans, items, audit,
+                                                  statuses, gen.items)
+    gen.writer = lambda txns: write_routing_state(folder, ep, story, plans, completed, statuses, txns, outdated, kept)
+    if not pending:
+        return
     blocks = effective_blocks(plans, set(seen))
     blocked = [f"IMG-{n:02d}: " + "; ".join(blocks[n]) for n in sorted(pending) if n in blocks]
     if blocked:
@@ -5118,11 +5606,6 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
         if problems:
             raise ValueError(f"{folder.name}: permanent references unavailable, nothing sent:\n" + "\n".join(problems))
     stamps = {n: fingerprint(output(folder, n)) for n in seen}
-    completed = await asyncio.to_thread(completed_fingerprints, folder, seen)
-    if ep is not None:
-        await asyncio.to_thread(note_replacements, folder, ep, story, completed)
-        await asyncio.to_thread(write_routing_state, folder, ep, story, plans, completed,
-                                    library.verified)
     ui = asyncio.Lock()
     save = asyncio.Lock()
     episode_cids: Dict[str, str] = {}
@@ -5174,26 +5657,81 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
             finally:
                 cooldown.resumed.set()
 
+    def unresolved(n, cause):
+        if gen.state(n) not in ("UNCERTAIN", "OUTPUT_REJECTED", "REFUSED"):
+            gen.set(n, "UNRESOLVED", detail=short_err(cause) if cause else "")
+        return SubmittedUnresolved(unresolved_message(folder, ep_no, n, gen.items.get(f"IMG-{n:02d}", {}),
+                                                      plans[n].thumbnail))
+
     async def produce(slot, n):
         dst = output(folder, n)
         plan = plans[n]
-        waits = 0
+        waits = recoveries = 0
+        last: Optional[BaseException] = None
         missing = [d for d in plan.deps if d not in seen]
         if missing:
             raise RuntimeError(f"IMG-{n:02} needs " + ", ".join(f"IMG-{d:02d}" for d in missing) +
                                ", which are not saved yet. Nothing sent.")
+        prior = (audit[n].sha if n in audit else "") or "none"
+        # The file that is there before the Send (a stale or duplicate image, or "none") is recorded, so a later
+        # audit can tell it apart from an image the owner saves from this submission's conversation.
+        slot.mark = lambda state, detail="": gen.set(n, state, tab=slot.name, detail=detail,
+                                                     prior_sha256=prior if state == "SUBMITTING" else None)
+        refs = []
         while True:
             epoch, observed = slot.switches, revision
+            if gen.submitted(n) and recoveries >= RESULT_RECOVERY_ROUNDS:
+                raise unresolved(n, last)
             try:
-                # Re-resolved for every attempt: a retry rebuilds and re-verifies the complete set.
-                refs = await asyncio.to_thread(resolve_references, plan, folder, library, seen, stamps)
-                data = await slot.generate(n, items[n], folder, plan, refs)
+                if gen.submitted(n):
+                    # The prompt of IMG-n was accepted (or may have been): only its existing turn may deliver the
+                    # image. Recovery never sends; a rejection it finds comes back here like any other answer.
+                    recoveries += 1
+                    slot.result_seen = slot.result_seen or gen.state(n) in ("RESULT_AVAILABLE", "DOWNLOAD_PENDING")
+                    log(f"{slot.name}: IMG-{n:02} was already submitted ({gen.state(n)}); recovering the same turn "
+                        f"({recoveries}/{RESULT_RECOVERY_ROUNDS}) after {type(last).__name__}: {short_err(last)}. "
+                        "No new Send.")
+                    data = await slot.recover(n, folder)
+                else:
+                    # Re-resolved for every attempt: a retry rebuilds and re-verifies the complete set.
+                    refs = await asyncio.to_thread(resolve_references, plan, folder, library, seen, stamps)
+                    recoveries = 0
+                    data = await slot.generate(n, items[n], folder, plan, refs)
                 slot.assert_epoch(epoch)
                 break
-            except Paused:
+            except SubmittedUnresolved as exc:
+                if gen.submitted(n):
+                    raise unresolved(n, exc) from exc
+                raise
+            except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, ReferenceRejected) as exc:
+                if gen.submitted(n):
+                    unresolved(n, exc)
+                raise
+            except Paused as exc:
+                if gen.submitted(n):
+                    last = exc
+                    continue
                 await cooldown.resumed.wait()
                 continue
+            except Refused as exc:
+                if gen.state(n) == "REFUSED":
+                    if plan.thumbnail:
+                        # Thumbnails are one-shot: a refused thumbnail waits for the owner instead of a new request.
+                        raise SubmittedUnresolved(unresolved_message(folder, ep_no, n, gen.items[f"IMG-{n:02d}"],
+                                                                     True)) \
+                            from exc
+                    gen.set(n, "NOT_SUBMITTED")            # a clearly refused request: bounded retry as before
+                    raise
+                if gen.submitted(n):
+                    last = exc
+                    continue
+                raise
             except Limited as exc:
+                if gen.submitted(n):
+                    last = exc                             # not a rejection of this turn: recover it
+                    continue
+                # Rejected before or by this turn (a rate-limit answer without any image): the shared cooldown and
+                # the account-switch prompt run first, then the item may be sent again.
                 if epoch != slot.switches:
                     continue
                 slot.resync = True
@@ -5202,41 +5740,86 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                     waits += 1
                     if waits > MAX_RATE_LIMIT_WAITS_PER_ITEM:
                         raise
-            except Exception:
+            except Exception as exc:
+                if gen.submitted(n):
+                    # Timeout, unstable result, navigation, viewer change or download failure after an accepted
+                    # Send: recover that same turn. A fresh generation request is never created for it.
+                    last = exc
+                    continue
                 if epoch == slot.switches:
                     raise
                 log(f"{slot.name}: IMG-{n:02} restarting after the ChatGPT ID switch")
         async with save:
-            dh = await asyncio.to_thread(dhash_bits, data)
-            if dh is None:
-                raise ValueError("Cannot hash downloaded image")
-            for prev, other in seen.items():
-                if hamming(dh, other) <= DHASH_DUP_MAX_BITS:
-                    raise ValueError(f"Possible duplicate IMG-{n:02} vs IMG-{prev:02}. Rejected.")
-            for key in plan.assets:
-                other = library.dhashes.get(key)
-                if other is not None and hamming(dh, other) <= DHASH_DUP_MAX_BITS:
-                    raise ValueError(f"IMG-{n:02} is a near copy of reference {REFERENCE_ASSETS[key]}. Rejected.")
+            try:
+                dims = light_check(data)
+                if isinstance(dims, str):
+                    raise OutputRejected(f"invalid PNG: {dims}")
+                problem = geometry_check(dims[0], dims[1], plan_geometry(plan, items[n]))
+                if problem:
+                    raise OutputRejected(f"geometry mismatch: {problem}")
+                digest = sha256_bytes(data)
+                same = next((m for m, other in shas.items() if other == digest), None)
+                if same is not None:
+                    exc = OutputRejected(f"identical bytes to IMG-{same:02}")
+                    exc.acceptable = False
+                    raise exc
+                dh = await asyncio.to_thread(dhash_bits, data)
+                if dh is None:
+                    raise OutputRejected("cannot hash the downloaded image")
+                for prev, other in seen.items():
+                    if hamming(dh, other) <= DHASH_DUP_MAX_BITS:
+                        raise OutputRejected(f"possible duplicate of IMG-{prev:02}")
+                for key in plan.assets:
+                    other = library.dhashes.get(key)
+                    if other is not None and hamming(dh, other) <= DHASH_DUP_MAX_BITS:
+                        raise OutputRejected(f"near copy of reference {REFERENCE_ASSETS[key]}")
+            except OutputRejected as exc:
+                kept = await asyncio.to_thread(preserve_rejected, folder, n, data, str(exc))
+                gen.set(n, "OUTPUT_REJECTED", tab=slot.name, detail=f"{exc}; download kept as {REJECTED_DIR}/{kept.name}")
+                if getattr(exc, "acceptable", True):
+                    choice = (f"move that file to {dst} to accept it as the owner (the mismatch is then reported, "
+                              f"not corrected), or run with --resubmit {ep_no}:{n} to allow one new generation.")
+                else:
+                    choice = (f"an exact copy cannot be accepted as a second image of the episode; run with "
+                              f"--resubmit {ep_no}:{n} to allow one new generation.")
+                raise OutputRejected(f"IMG-{n:02}: downloaded image rejected ({exc}). The download is kept unchanged "
+                                     f"as {kept}. It is not generated again automatically: {choice}") from None
+            # Recorded before the file is written: if the bookkeeping below is interrupted, the next audit knows this
+            # file is the agent's own validated download (and the inputs it was made from), not an owner image.
+            ref_shas = ({ref.key: f.sha256 for ref, f in zip(plan.refs, refs)} if len(refs) == len(plan.refs)
+                        else current_ref_shas(folder, plan, statuses))
+            inputs = expected_inputs(n, plan, items[n], ref_shas)
+            gen.note(n, result_sha256=digest, result_inputs=inputs)
             try:
                 await asyncio.to_thread(atomic, dst, data, expected=pending[n])
                 if not await asyncio.to_thread(valid, dst):
                     raise OSError(f"Saved PNG validation failed: {dst}")
             except Exception as exc:
+                kept = None
+                with suppress(Exception):
+                    kept = await asyncio.to_thread(preserve_rejected, folder, n, data, "save failed")
+                gen.set(n, "OUTPUT_REJECTED", tab=slot.name, detail=f"save failed: {short_err(exc)}"
+                        + (f"; download kept as {REJECTED_DIR}/{kept.name}" if kept else ""))
                 raise SaveFailed(f"Cannot safely save {dst}: {exc}") from exc
-            seen[n] = dh
-            stamps[n] = fingerprint(dst)
-            completed[n] = {"file": dst.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
-                            "saved": datetime.now().isoformat(timespec="seconds")}
-            del pending[n]
+            # Saved and validated: from here on nothing may lead to another request for IMG-n.
+            seen[n], shas[n] = dh, digest
+            pending.pop(n, None)
+            try:
+                stamps[n] = fingerprint(dst)
+                completed[n] = completion_record(dst.name, data, dims, "generated", inputs)
+                outdated.pop(f"IMG-{n:02d}", None)
+            except Exception as exc:
+                # The transaction stays (with this file's fingerprint and inputs): the next audit accepts the file
+                # as the agent's own image and builds its record then.
+                log(f"{slot.name}: IMG-{n:02} saved, but its completion record could not be built "
+                    f"({short_err(exc)}); its transaction keeps the saved image's fingerprint")
+                raise
+            # One state write adds the completion record and removes the transaction; a failed write is logged and
+            # the transaction (with this file's fingerprint) stays on disk.
+            gen.set(n, "SAVED")
             log(f"{slot.name}: SAVED {dst.name}")
             if n == 1:
                 log(f"Master verified: {dst.name}. TAB-1 odd / TAB-2 even, strict sequential order.")
-        if ep is not None:
-            try:
-                await asyncio.to_thread(write_routing_state, folder, ep, story, plans, completed,
-                                        library.verified)
-            except OSError as exc:
-                log(f"Routing state not updated ({short_err(exc)}); the saved image is unaffected")
 
     if 1 in seen:
         log(f"Master verified: {output(folder, 1).name}. TAB-1 odd / TAB-2 even, strict sequential order.")
@@ -5253,72 +5836,77 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 try:
                     await produce(slot, n)
                     break
-                except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, SaveFailed, ReferenceRejected):
-                    # A third chat, an unconfirmed resend or a rejected reference set stops the episode here.
-                    # A rate limit that outlasts its waits costs one try, as in V11.18.
+                except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, SaveFailed, ReferenceRejected,
+                        SubmittedUnresolved):
+                    # A third chat, an unconfirmed or unresolved submission or a rejected reference set stops the
+                    # episode here. A rate limit that outlasts its waits costs one try, as in V11.18.
                     raise
                 except Exception as exc:
+                    if n in seen:
+                        # Saved and validated before the failure: never another request for this image.
+                        log(f"{slot.name}: IMG-{n:02} is saved; a later bookkeeping step failed "
+                            f"({type(exc).__name__}: {short_err(exc)}). Continuing with the next image.")
+                        break
+                    if gen.submitted(n):
+                        # Safety net: whatever happened, an accepted prompt is never sent a second time.
+                        raise unresolved(n, exc) from exc
                     slot.resync = True
                     reason = " ".join(str(exc).split()) or "Timed out waiting for the composer, upload or result"
-                    log(f"{slot.name}: IMG-{n:02} try {attempt}/3 failed ({type(exc).__name__}) {reason}")
+                    where = ("was rejected by ChatGPT without an image" if getattr(exc, "rejected_turn", False)
+                             else "failed before submission")
+                    log(f"{slot.name}: IMG-{n:02} try {attempt}/3 {where} ({type(exc).__name__}) {reason}")
                     if attempt == 3:
                         later = [f"IMG-{m:02d}" for m in order if m > n]
                         raise RuntimeError(f"{folder.name}: IMG-{n:02} failed 3 tries. Strict sequential order stops "
                                            f"here" + (f"; not started: {', '.join(later)}" if later else "")) from exc
     finally:
         pages[:] = [slot.page for slot in slots]
-    _, missing = await asyncio.to_thread(inventory, folder, items)
-    if missing:
-        raise ValueError(f"Incomplete or duplicate episode outputs in {folder}: {list(missing)}")
+    final = await asyncio.to_thread(audit_outputs, folder, ep, plans, items, statuses, deep=True)
+    bad = {f"IMG-{n:02d}": a.state for n, a in sorted(final.items()) if not a.done}
+    if bad:
+        raise ValueError(f"Incomplete, duplicate or out-of-date episode outputs in {folder}: {bad}")
 
 
-def completed_fingerprints(folder, seen):
-    out = {}
-    for n in sorted(seen):
-        path = output(folder, n)
-        data = path.read_bytes()
-        out[n] = {"file": path.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
-                  "saved": datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")}
-    return out
+class StateFileError(ValueError):
+    """The episode state file exists but cannot be read. It may hold unresolved submissions, so nothing may run
+    as if it were empty, and it is never rewritten from a partial read."""
 
 
 def load_routing_state(folder):
+    """The episode state, or None only when there is no state file. A file that exists but cannot be read or
+    parsed raises StateFileError (a short lock is retried first)."""
+    path = folder / ROUTING_STATE_FILE
+    for attempt in range(5):
+        try:
+            raw = path.read_bytes()
+            break
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if attempt == 4:
+                raise StateFileError(f"{path} exists but cannot be read ({short_err(exc)}). It may record "
+                                     "unresolved submissions, so nothing is sent until it is readable.") from exc
+            time.sleep(0.2)
     try:
-        data = json.loads((folder / ROUTING_STATE_FILE).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
+        data = json.loads(raw.decode("utf-8"))            # UTF-16 (PowerShell 5 '>' / Out-File) is damage too
+    except ValueError as exc:
+        raise StateFileError(f"{path} is damaged ({short_err(exc)}). It may record unresolved submissions, so "
+                             "nothing is sent until it is repaired or restored. Moving it away forgets every record "
+                             "in it, including unresolved submissions.") from exc
+    if not isinstance(data, dict):
+        raise StateFileError(f"{path} does not hold a state record; restore it or move it away.")
+    return data
 
 
-def note_replacements(folder, ep, story, completed):
-    """Report completed images that differ from the last run. An owner-approved replacement is kept and used."""
-    state = load_routing_state(folder)
-    if not state:
-        return []
-    if state.get("episode") != ep.episode or (story and state.get("story_md_name") not in (None, story.get("story_md_name"))):
-        log(f"Ignoring {ROUTING_STATE_FILE} in {folder}: it belongs to another episode or story")
-        return []
-    changed = []
-    for key, old in (state.get("completed") or {}).items():
-        m = re.fullmatch(r"IMG-([0-9]+)", key)
-        if not m or not isinstance(old, dict):
-            continue
-        n = int(m[1])
-        now = completed.get(n)
-        if now is None:
-            log(f"{key} recorded as completed in the last run is missing or invalid now; it will be generated again")
-        elif now["sha256"] != old.get("sha256"):
-            changed.append(n)
-            log(f"{key} was replaced since the last run; the replacement is kept and used as the reference")
-    return changed
-
-
-def write_routing_state(folder, ep, story, plans, completed, statuses=None):
+def write_routing_state(folder, ep, story, plans, completed, statuses=None, transactions=None, outdated=None,
+                        kept=()):
     """Episode-local routing state. No conversation ids, URLs, cookies or credentials are stored.
-    statuses (library.verified) name the permanent file variant actually uploaded."""
+    statuses name the permanent file variant actually uploaded; completed records carry the input fingerprints that
+    later runs compare; transactions keep unresolved submissions across restarts; kept images are reported KEPT."""
     done = set(completed)
     blocks = effective_blocks(plans, done)
-    records = [routing_record(plan, ep, ep.items[n], plan_status(plan, done, blocks)[0], statuses)
+    records = [routing_record(plan, ep, ep.items[n], "KEPT" if n in kept and n in done else
+                              plan_status(plan, done, blocks)[0], statuses)
                for n, plan in sorted(plans.items())]
     designs = {f"IMG-{n:02d}": {"design": p.design, "file": asset_file(p.poster, statuses) if p.poster else None,
                                 "reason": p.design_reason} for n, p in sorted(plans.items()) if p.thumbnail}
@@ -5333,12 +5921,417 @@ def write_routing_state(folder, ep, story, plans, completed, statuses=None):
         "pending_dependencies": {f"IMG-{n:02d}": [f"IMG-{d:02d}" for d in p.deps if d not in done]
                                  for n, p in sorted(plans.items()) if n not in done},
         "routing": records,
+        # Unresolved generation transactions survive restarts so an accepted prompt is never sent twice.
+        "transactions": dict(transactions if transactions is not None else
+                             (load_routing_state(folder) or {}).get("transactions") or {}),
+        # Records of outputs that will be generated again: kept until replaced, so staleness is never forgotten.
+        "outdated": dict(outdated or {}),
     }
     atomic(folder / ROUTING_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 class SaveFailed(RuntimeError):
     """Do not spend further generations when the file cannot be safely committed."""
+
+
+# ── V11.20 output audit: one inventory decision for the dry run, the preflight and the live run ─────────────
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text):
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def pillow_available():
+    try:
+        import importlib.util as util
+        return util.find_spec("PIL") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def text_instructions(prompt):
+    """The sentences that ask for rendered text (title, banner, lettering): the thumbnail typography."""
+    return " ".join(s for _, _, s in _sentences(prompt) if TEXT_REQUEST_RE.search(s) or STRONG_TEXT_REQUEST_RE.search(s))
+
+
+def expected_inputs(n, plan, prompt, ref_shas):
+    """Everything that decides what image n must look like: the verbatim scene prompt, the exact message sent,
+    the ordered references with their content fingerprints, the thumbnail design and text, and the geometry."""
+    return {
+        "agent_version": VERSION,
+        "scene_prompt": prompt, "scene_prompt_sha256": sha256_text(prompt),
+        "message_sha256": sha256_text(message(n, prompt, plan)),
+        "references": [{"id": ref.key, "sha256": ref_shas.get(ref.key)} for ref in plan.refs],
+        "dependencies": [f"IMG-{d:02d}" for d in plan.deps],
+        "thumbnail_design": plan.design if plan.thumbnail else None,
+        "thumbnail_text_mode": plan.text_mode,
+        "thumbnail_text_sha256": sha256_text(text_instructions(prompt)) if plan.thumbnail else None,
+        "geometry": plan_geometry(plan, prompt).label,
+    }
+
+
+def _first_difference(old, new, width=70):
+    import difflib
+    a, b = (old or "").split(), (new or "").split()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            before = " ".join(a[max(0, i1 - 3):i2 + 3])[:width]
+            after = " ".join(b[max(0, j1 - 3):j2 + 3])[:width]
+            return f"'{before}' -> '{after}'"
+    return ""
+
+
+def input_differences(old, new):
+    """(invalidating reasons, informational notes) between a completion record's inputs and the current ones."""
+    reasons, notes = [], []
+    if old.get("scene_prompt_sha256") != new["scene_prompt_sha256"]:
+        diff = _first_difference(old.get("scene_prompt"), new["scene_prompt"])
+        what = ("thumbnail text changed" if old.get("thumbnail_text_sha256") not in (None, new["thumbnail_text_sha256"])
+                else "scene prompt changed")
+        reasons.append(what + (f": {diff}" if diff else ""))
+    if old.get("thumbnail_design") != new["thumbnail_design"]:
+        reasons.append(f"thumbnail design changed {old.get('thumbnail_design') or 'none'} -> "
+                       f"{new['thumbnail_design'] or 'none'}")
+    old_ids = [r.get("id") for r in old.get("references") or []]
+    new_ids = [r["id"] for r in new["references"]]
+    if old_ids != new_ids:
+        what = "attachment order changed" if sorted(old_ids) == sorted(new_ids) else "references changed"
+        reasons.append(f"{what}: {', '.join(old_ids) or 'none'} -> {', '.join(new_ids) or 'none'}")
+    else:
+        for o, c in zip(old.get("references") or [], new["references"]):
+            if o.get("sha256") and c["sha256"] and o["sha256"] != c["sha256"]:
+                reasons.append(f"reference {c['id']} changed since this image was generated")
+    if not reasons and old.get("message_sha256") != new["message_sha256"]:
+        if old.get("agent_version") == new["agent_version"]:
+            reasons.append("generation instructions changed")
+        else:
+            notes.append(f"instruction wording differs from {old.get('agent_version') or 'an older version'}; "
+                         "the scene, references and design are unchanged, so the image is kept")
+    return reasons, notes
+
+
+class OutputAudit:
+    """Inventory verdict for one expected output: COMPLETED (fully verified), PROVISIONAL (deep validation
+    unavailable), KEPT (a valid image kept unchanged although it differs from the current requirement: a geometry
+    mismatch, or changed inputs of an owner-approved image; never generated again automatically), MISSING / CORRUPT /
+    DUPLICATE / STALE (to generate), UNRESOLVED (an earlier submission has no saved result: never resent
+    automatically) or BLOCKED (an owner image that cannot be used). owner: the owner provided or approved the file."""
+    DONE = ("COMPLETED", "PROVISIONAL", "KEPT")
+    REDO = ("MISSING", "CORRUPT", "DUPLICATE", "STALE")
+
+    def __init__(self, n, state, reasons=(), *, sha="", size=None, dh=None, stamp=None, record=None, notes=(),
+                 owner=False):
+        self.n, self.state, self.reasons, self.notes = n, state, list(reasons), list(notes)
+        self.sha, self.size, self.dh, self.stamp, self.record = sha, size, dh, stamp, record
+        self.owner = owner
+        # The file is the agent's own saved download of an open transaction (bookkeeping interrupted): that
+        # transaction is resolved, and agent_inputs are the inputs the image was made from.
+        self.resolved_txn, self.agent_inputs = False, None
+
+    @property
+    def done(self):
+        return self.state in self.DONE
+
+    @property
+    def redo(self):
+        return self.state in self.REDO
+
+
+def current_ref_shas(folder, plan, statuses):
+    """Content fingerprints of the files plan would upload now (Folder 2 images and resolved Folder 1 variants)."""
+    out = {}
+    for ref in plan.refs:
+        if ref.image is not None:
+            path = output(folder, ref.image)
+        else:
+            status = (statuses or {}).get(ref.asset)
+            path = Path(status.path) if status is not None and status.ok else None
+        if path is not None:
+            with suppress(OSError):
+                out[ref.key] = sha256_bytes(path.read_bytes())
+    return out
+
+
+def completion_record(name, data, dims, baseline, inputs):
+    """baseline: generated (by this agent, inputs exact), adopted (an older image; current inputs adopted) or owner
+    (an owner replacement; current inputs adopted)."""
+    w, h = dims if isinstance(dims, tuple) else (0, 0)
+    return {"file": name, "sha256": sha256_bytes(data), "size": len(data), "dims": f"{w}x{h}" if w else None,
+            "saved": datetime.now().isoformat(timespec="seconds"), "baseline": baseline, "inputs": inputs}
+
+
+def settle_records(folder, ep, story, plans, items, audit, statuses, transactions):
+    """Write the routing state before generation: verified images keep their record; images without V11.20 input
+    fingerprints get the current inputs as baseline (later changes are then detected). Records of outputs that
+    will be generated again are kept as 'outdated', so an interrupted run never forgets that they are stale.
+    Returns (completed, outdated)."""
+    state = load_routing_state(folder) or {}
+    if state.get("episode") not in (None, ep.episode):
+        state = {}
+    old = {k: v for k, v in {**(state.get("outdated") or {}), **(state.get("completed") or {})}.items()
+           if isinstance(v, dict)}
+    old_routing = {r.get("image_id"): r for r in state.get("routing") or [] if isinstance(r, dict)}
+    completed, outdated = {}, {}
+    for n, a in sorted(audit.items()):
+        key, path = f"IMG-{n:02d}", output(folder, n)
+        rec = old.get(key)
+        if a.resolved_txn and a.agent_inputs is not None:
+            # The agent's own image whose bookkeeping was interrupted: recorded with the inputs it was made from.
+            record = completion_record(path.name, path.read_bytes(), a.size, "generated", a.agent_inputs)
+            if a.done:
+                completed[n] = record
+            else:
+                outdated[key] = record
+            continue
+        if not a.done:
+            legacy = rec is None or not isinstance(rec.get("inputs"), dict)
+            if rec is not None or (legacy and a.state == "STALE"):
+                rec = dict(rec or {})
+                if legacy and not rec.get("legacy_routing") and key in old_routing:
+                    # A V11.19 record: its routing is rewritten below, so keep it here. Staleness found through it
+                    # then survives an interrupted run.
+                    rec["legacy_routing"] = old_routing[key]
+                if legacy and a.state == "STALE" and a.sha and rec.get("stale_sha256") != a.sha:
+                    # Without V11.20 fingerprints nothing could find this again once its cause is gone (for example
+                    # the earlier image it was made from has been generated again): the verdict stays with this
+                    # exact file until the image is generated again.
+                    rec["stale_sha256"], rec["stale_reasons"] = a.sha, list(a.reasons)
+                outdated[key] = rec
+            continue
+        if rec is not None and rec.get("sha256") == a.sha and isinstance(rec.get("inputs"), dict):
+            completed[n] = rec
+            continue
+        data = path.read_bytes()
+        baseline = "owner" if a.owner else "adopted"
+        completed[n] = completion_record(path.name, data, a.size, baseline,
+                                         expected_inputs(n, plans[n], items[n], current_ref_shas(folder, plans[n], statuses)))
+        if rec is not None and rec.get("saved"):
+            completed[n]["first_saved"] = rec["saved"]
+    write_routing_state(folder, ep, story, plans, completed, statuses, transactions, outdated,
+                        {n for n, a in audit.items() if a.state == "KEPT"})
+    return completed, outdated
+
+
+def report_audit(folder, audit, sink=None):
+    sink = sink or log
+    grouped = collections.defaultdict(list)
+    for n, a in sorted(audit.items()):
+        if (not a.done and a.state != "MISSING") or a.state == "KEPT":
+            sink(f"IMG-{n:02d} {a.state}: " + "; ".join(a.reasons))
+        for note in a.notes:
+            grouped[note].append(f"IMG-{n:02d}")
+    for note, names in grouped.items():
+        sink(f"{', '.join(names)}: {note}")
+    done = [f"IMG-{n:02d}" for n, a in sorted(audit.items()) if a.done and a.state != "KEPT"]
+    if done:
+        sink(f"{folder.name}: verified against the current inputs, kept: " + ", ".join(done))
+    kept = [f"IMG-{n:02d}" for n, a in sorted(audit.items()) if a.state == "KEPT"]
+    if kept:
+        sink(f"{folder.name}: kept unchanged although they differ from the current requirement (reported above, "
+             "never generated again automatically): " + ", ".join(kept))
+
+
+def unresolved_message(folder, ep_no, n, txn, thumbnail=True):
+    when = f"{txn.get('tab') or 'tab unknown'}, {txn.get('updated') or 'time unknown'}"
+    if txn.get("state") == "REFUSED":
+        why = ("Thumbnails are one-shot, so it is not sent again automatically" if thumbnail else
+               "The run stopped before its retry, so it is not sent again automatically after a restart")
+        return (f"ChatGPT refused the {'thumbnail ' if thumbnail else ''}prompt of IMG-{n:02d} without an image "
+                f"({when})" + (f": {txn['detail']}" if txn.get("detail") else "") +
+                f". {why}. Adjust the prompt if needed, then run with --resubmit {ep_no}:{n} to allow one new "
+                "generation.")
+    return (f"IMG-{n:02d} was submitted to ChatGPT ({txn.get('state')}, {when}) and no validated image was saved"
+            + (f": {txn['detail']}" if txn.get("detail") else "") +
+            f". It is not sent again automatically. Save that image from its ChatGPT conversation as "
+            f"{output(folder, n).name} in {folder}, or run with --resubmit {ep_no}:{n} to allow one new generation.")
+
+
+def audit_outputs(folder, ep, plans, items, statuses=None, *, deep=None, resubmit=()):
+    """One read-only inventory decision per expected output, shared by the dry run, the preflight and the live run.
+    deep=True (Pillow): full PNG decode and near-duplicate dHash, as the live run; deep=False (standard library):
+    header checks and exact duplicates only, so a passing image is PROVISIONAL, never guaranteed."""
+    if deep is None:
+        deep = pillow_available()
+    state = load_routing_state(folder) if folder.is_dir() else None
+    if state and state.get("episode") not in (None, ep.episode):
+        state = None                                          # another episode's state file
+    state = state or {}
+    records = {k: v for k, v in {**(state.get("outdated") or {}), **(state.get("completed") or {})}.items()
+               if isinstance(v, dict)}
+    old_routing = {r.get("image_id"): r for r in state.get("routing") or [] if isinstance(r, dict)}
+    txns = {k: v for k, v in (state.get("transactions") or {}).items()
+            if isinstance(v, dict) and k not in {f"IMG-{m:02d}" for m in resubmit}}
+    ep_no = ep.episode or 0
+    out, shas, lib_shas = {}, {}, {}
+    for n in sorted(items):
+        key, dst = f"IMG-{n:02d}", output(folder, n)
+        txn = txns.get(key) if (txns.get(key) or {}).get("state") in SUBMITTED_STATES else None
+        thumb = bool(getattr(plans.get(n), "thumbnail", False))
+        stamp = fingerprint(dst) if folder.is_dir() else None
+        if stamp is None:
+            out[n] = (OutputAudit(n, "UNRESOLVED", [unresolved_message(folder, ep_no, n, txn, thumb)]) if txn else
+                      OutputAudit(n, "MISSING"))
+            continue
+        data = dst.read_bytes()
+        sha = sha256_bytes(data)
+        rec = records.get(key)
+        saved_by_agent, agent_inputs = False, None
+        if txn is not None:
+            prior = txn.get("prior_sha256")
+            if sha == txn.get("result_sha256"):
+                # The agent's own validated download of that submission; only the bookkeeping after it was lost.
+                saved_by_agent, txn = True, None
+                agent_inputs = txns[key].get("result_inputs") if isinstance(txns[key].get("result_inputs"), dict) \
+                    else None
+            elif (sha == prior) if prior else (rec is not None and rec.get("sha256") == sha):
+                # The file is the one that was there before this submission (a stale or duplicate image being
+                # generated again): the submission itself is unresolved.
+                out[n] = OutputAudit(n, "UNRESOLVED", [unresolved_message(folder, ep_no, n, txn, thumb),
+                                                       f"{dst.name} is still the image from before that submission"],
+                                     sha=sha, stamp=stamp, record=rec)
+                continue
+        # Owner files: the result of an unresolved submission saved by the owner, a replacement of a recorded image,
+        # or an image accepted that way earlier. They are never overwritten or generated again automatically.
+        saved_by_owner = txn is not None
+        replaced = rec is not None and rec.get("sha256") not in (None, sha) and not saved_by_agent
+        approved = rec is not None and rec.get("sha256") == sha and rec.get("baseline") == "owner"
+        owner = saved_by_owner or replaced or approved
+        if deep:
+            try:
+                _, w, h = decode(data)
+                size = (w, h)
+            except Exception as exc:
+                size = f"{type(exc).__name__}: {exc}"
+        else:
+            size = light_check(data)
+        if isinstance(size, str):
+            # An owner's replacement in another image format (a JPEG or WebP saved as .png), or a complete PNG below
+            # the technical minimum, is kept and stops the run; a damaged PNG, of the agent or of an older run, is
+            # generated again (atomic() keeps a .bak).
+            head = image_header(data)
+            small = (not isinstance(head, str) and head[0] == "PNG" and
+                     (min(head[1], head[2]) < MIN_IMAGE_SIDE or len(data) <= 50 * 1024))
+            foreign = foreign_image_format(data)
+            state = "UNRESOLVED" if txn else "BLOCKED" if replaced and (foreign or small) else "CORRUPT"
+            advice = ("convert it to PNG" if foreign else
+                      f"replace it with a PNG of at least {MIN_IMAGE_SIDE} px per side and over 50 KiB")
+            out[n] = OutputAudit(n, state, ([unresolved_message(folder, ep_no, n, txn, thumb)] if txn else []) +
+                                 [f"invalid PNG: {size}"] +
+                                 ([f"the owner's replacement is kept: {advice}, or delete {dst.name} to have it "
+                                   "generated again"] if state == "BLOCKED" else []),
+                                 sha=sha, stamp=stamp, record=rec, owner=replaced)
+            continue
+        shas[key] = sha
+        a = OutputAudit(n, "COMPLETED" if deep else "PROVISIONAL", sha=sha, size=size, stamp=stamp, record=rec,
+                        owner=owner)
+        a.resolved_txn, a.agent_inputs = saved_by_agent, agent_inputs
+        if not deep:
+            a.notes.append("standard-library check only (no Pillow): pixel data and near duplicates not verified")
+        if saved_by_agent:
+            a.notes.append("saved and validated by the agent; the state update after saving was interrupted")
+        elif saved_by_owner:
+            a.notes.append(f"saved by the owner after the unresolved submission ({txn.get('state')}); accepted as "
+                           "its result")
+        elif replaced:
+            a.notes.append(f"replaced since it was saved on {rec.get('saved', '?')}: kept as the owner-approved image")
+        elif approved:
+            a.notes.append("owner-approved image: kept as it is")
+        same = next((m for m, other in out.items() if other.done and other.sha == sha), None)
+        if same is not None:
+            if owner:
+                a.state, a.reasons = "BLOCKED", [
+                    f"identical bytes to IMG-{same:02d}: one picture cannot be two images of the episode. Replace or "
+                    f"remove {dst.name}" + (f", then run with --resubmit {ep_no}:{n} to allow one new generation"
+                                            if saved_by_owner else "")]
+            else:
+                a.state, a.reasons = "DUPLICATE", [f"duplicate of IMG-{same:02d} (identical bytes)"]
+            out[n] = a
+            continue
+        if deep:
+            a.dh = dhash_bits(dst)
+            if a.dh is None:
+                a.state, a.reasons = "CORRUPT", ["cannot compute the image hash"]
+                out[n] = a
+                continue
+            near = next((m for m, other in out.items() if other.done and other.dh is not None and
+                         hamming(a.dh, other.dh) <= DHASH_DUP_MAX_BITS), None)
+            if near is not None:
+                if not owner:
+                    a.state, a.reasons = "DUPLICATE", [f"duplicate of IMG-{near:02d} (near-identical picture)"]
+                    out[n] = a
+                    continue
+                # Never "fully verified" beside the image it repeats; kept because the owner provided it.
+                a.state, a.reasons = "KEPT", [f"near-identical to IMG-{near:02d}"]
+                a.notes.append("owner-provided near-duplicate kept unchanged; replace or delete it to have it "
+                               "generated again")
+        plan = plans.get(n)
+        # Geometry is reported, never a reason to generate an existing image again (nothing is cropped or resent).
+        problem = geometry_check(size[0], size[1], plan_geometry(plan, items[n]))
+        if problem:
+            a.state, a.reasons = "KEPT", a.reasons + [f"geometry mismatch: {problem}"]
+            why = ("accepted by the owner" if owner else
+                   "saved before the V11.20 geometry check" if not isinstance((rec or {}).get("inputs"), dict) else
+                   "saved under an earlier geometry requirement")
+            a.notes.append(f"wrong-geometry image kept unchanged ({why}); delete it to have it generated again")
+        if plan is None:
+            out[n] = a
+            continue
+        recorded = (rec["inputs"] if rec is not None and rec.get("sha256") == sha and isinstance(rec.get("inputs"), dict)
+                    else agent_inputs)
+        if recorded is not None:
+            ref_shas = {}
+            for ref in plan.refs:
+                if ref.image is not None:
+                    ref_shas[ref.key] = shas.get(f"IMG-{ref.image:02d}")
+                elif statuses and statuses.get(ref.asset) is not None and statuses[ref.asset].ok:
+                    path = statuses[ref.asset].path
+                    if path not in lib_shas:
+                        with suppress(OSError):
+                            lib_shas[path] = sha256_bytes(Path(path).read_bytes())
+                    ref_shas[ref.key] = lib_shas.get(path)
+            reasons, notes = input_differences(recorded, expected_inputs(n, plan, items[n], ref_shas))
+            a.notes += notes
+            if reasons and owner:
+                a.state = "KEPT"
+                a.reasons += [f"changed since the owner approved it: {r}" for r in reasons]
+                a.notes.append("owner-approved image kept unchanged; delete it to have it generated again")
+            elif reasons:
+                a.state, a.reasons = "STALE", reasons + a.reasons
+        elif saved_by_agent:
+            pass                                   # no inputs recorded with it: the current plan becomes its baseline
+        elif not owner and rec is not None and rec.get("stale_sha256") == sha and rec.get("stale_reasons"):
+            a.state, a.reasons = "STALE", [f"{r} (found by an earlier run)" for r in rec["stale_reasons"]] + a.reasons
+        elif not owner:
+            old = (rec or {}).get("legacy_routing") or old_routing.get(key)
+            if old is not None:
+                # V11.19 kept the routing record of each image: references and design are still comparable.
+                old_ids = [r.get("image") or r.get("asset") for r in old.get("ordered_references") or []]
+                new_ids = [r.key for r in plan.refs]
+                if old_ids != new_ids:
+                    a.state, a.reasons = "STALE", [f"references changed: {', '.join(old_ids) or 'none'} -> "
+                                                   f"{', '.join(new_ids) or 'none'} (V11.19 record)"] + a.reasons
+                elif plan.thumbnail and old.get("thumbnail_design") != plan.design:
+                    a.state, a.reasons = "STALE", [f"thumbnail design changed {old.get('thumbnail_design') or 'none'}"
+                                                   f" -> {plan.design or 'none'} (V11.19 record)"] + a.reasons
+            if a.done:
+                a.notes.append("no V11.20 input record (older run or saved by the owner): scene text could not be "
+                               "compared; the current inputs become its baseline on the next live run")
+        out[n] = a
+    # An image generated from a dependency that will be generated again is out of date too (owner files are kept).
+    for n in sorted(items):
+        a, plan = out[n], plans.get(n)
+        if a.done and plan is not None:
+            redo = [d for d in plan.deps if d in out and (out[d].redo or out[d].state == "UNRESOLVED")]
+            if redo and a.owner:
+                a.notes.append("depends on " + ", ".join(f"IMG-{d:02d}" for d in redo) + ", which will be generated "
+                               "again; kept because the owner provided it")
+            elif redo:
+                a.state = "STALE"
+                a.reasons.append("depends on " + ", ".join(f"IMG-{d:02d}" for d in redo) +
+                                 ", which will be generated again")
+    return out
 
 
 PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -5449,17 +6442,46 @@ def episode_folder(base, path):
     return resolve_episode_dir(base, path)[0]
 
 
+def foreign_image_format(data):
+    """The name of a non-PNG image format recognised from its signature (JPEG, WebP, GIF, BMP, AVIF/HEIC), else ''."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "WebP"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "GIF"
+    if data[:2] == b"BM" and len(data) > 26:
+        return "BMP"
+    if data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"):
+        return "AVIF/HEIC"
+    return ""
+
+
+def light_check(data):
+    """Standard-library mirror of decode(): (w, h) for a technically acceptable PNG, else the reason as str.
+    Checks signature, header, end-of-file trailer, minimum side and size; pixel data is not decoded."""
+    head = image_header(data)
+    if isinstance(head, str):
+        return head
+    if head[0] != "PNG":
+        return f"{head[0]} data, expected PNG"
+    _, w, h = head
+    if not data.endswith(PNG_TRAILER):
+        return "incomplete PNG (no IEND trailer)"
+    if min(w, h) < MIN_IMAGE_SIDE:
+        return f"minimum side {MIN_IMAGE_SIDE}, got {w}x{h}"
+    if len(data) <= 50 * 1024:
+        return "PNG must exceed 50 KiB"
+    return w, h
+
+
 def light_png_ok(path):
-    """Standard-library mirror of decode(): PNG signature and trailer, portrait, minimum side, size."""
+    """Standard-library technical check of one output file (no geometry, no pixel decoding)."""
     try:
         data = path.read_bytes()
     except OSError:
         return False
-    head = image_header(data)
-    if isinstance(head, str) or head[0] != "PNG":
-        return False
-    _, w, h = head
-    return min(w, h) >= MIN_IMAGE_SIDE and h > w and len(data) > 50 * 1024
+    return not isinstance(light_check(data), str)
 
 
 def validate_reference_config(cfg):
@@ -5496,7 +6518,7 @@ def plan_story(path, cfg):
     return items, plans, ep
 
 
-def report_plans(base, path, items, plans, ep, statuses, routing_json=False):
+def report_plans(base, path, items, plans, ep, statuses, routing_json=False, resubmit=()):
     """Print the routing manifest and every ordered plan. Returns problems that would stop a live run."""
     ep_no = extract_episode_number(path.stem) or 0
     folder, layout, notes, dir_problem = resolve_episode_dir(base, path)
@@ -5505,25 +6527,45 @@ def report_plans(base, path, items, plans, ep, statuses, routing_json=False):
     for note in notes:
         print(f"  Note: {note}")
     problems = [f"EP {ep_no}: {dir_problem}"] if dir_problem else []
-    done = {n for n in items if folder.is_dir() and light_png_ok(output(folder, n))}
+    # The same inventory decision as the live run (read-only). Without Pillow only standard-library checks run,
+    # so a passing image is PROVISIONAL instead of guaranteed.
+    deep = pillow_available()
+    try:
+        audit = (audit_outputs(folder, ep, plans, items, statuses, deep=deep, resubmit=resubmit)
+                 if folder.is_dir() and not dir_problem else {n: OutputAudit(n, "MISSING") for n in items})
+    except StateFileError as exc:
+        problems.append(f"EP {ep_no}: {exc}")
+        audit = {n: OutputAudit(n, "BLOCKED", ["the episode state file cannot be read"]) for n in items}
+    done = {n for n, a in audit.items() if a.done}
     blocks = effective_blocks(plans, done)
+    print("  Inventory check: " + ("full, the same as the live run (PNG decode, geometry, near-duplicate dHash, "
+                                   "input fingerprints)" if deep else
+                                   "standard library only (Pillow not installed): geometry, exact duplicates and "
+                                   "input fingerprints are checked; pixel data and near duplicates are not, so "
+                                   "passing images are PROVISIONAL"))
     print(f"\n  EP-{ep_no:02d} ROUTING MANIFEST")
-    for line in manifest_lines(ep, plans, done, blocks, statuses):
+    for line in manifest_lines(ep, plans, done, blocks, statuses, audit=audit):
         print("  " + line)
     for n in sorted(items):
         plan = plans[n]
-        status, missing = plan_status(plan, done, blocks, statuses)
+        status, missing = plan_status(plan, done, blocks, statuses, audit)
+        a = audit[n]
         print(f"\n  EP-{ep_no:02d} | IMG-{n:02d}" + (" | THUMBNAIL" if plan.thumbnail else "") +
               f" | {plan.rule} | {plan.category} | plan source: {plan.origin}")
-        print(f"    Output: {output(folder, n).name} - " +
-              ("COMPLETED (valid PNG header; resume keeps it)" if n in done else "TO GENERATE"))
+        verdicts = {"COMPLETED": ("COMPLETED (owner-approved image, kept as it is)" if a.owner else
+                                  "COMPLETED (verified against the current inputs; resume keeps it)"),
+                    "PROVISIONAL": "PROVISIONAL (standard-library checks passed; deep validation unavailable)",
+                    "KEPT": "KEPT (kept unchanged, never generated again automatically): " + "; ".join(a.reasons),
+                    "MISSING": "TO GENERATE"}
+        print(f"    Output: {output(folder, n).name} - " + verdicts.get(a.state, f"{a.state}: " + "; ".join(a.reasons)))
+        print(f"    Required geometry: {plan_geometry(plan, items[n]).label}")
         if plan.thumbnail:
             print(f"    Thumbnail design: {plan.design or 'none'} ({plan.design_reason or 'no poster'}) | "
                   f"text mode: {plan.text_mode}")
         for i, ref in enumerate(plan.refs, 1):
             if ref.image is not None:
                 name = output(folder, ref.image).name
-                state = ("READY (validated PNG header)" if ref.image in done else
+                state = (f"READY ({audit[ref.image].state.lower()})" if ref.image in done else
                          f"PENDING (generated in this run before IMG-{n:02d})" if ref.image in items else
                          "BLOCKED (not generated in this episode)")
             else:
@@ -5545,40 +6587,66 @@ def report_plans(base, path, items, plans, ep, statuses, routing_json=False):
         for why in (blocks.get(n, []) if n not in done else plan.blocked):
             print(f"    BLOCKED: {why}")
         print("    Expected Generated Images: 1")
-        if n not in done and status == "BLOCKED":
-            problems += [f"EP {ep_no} IMG-{n:02d}: {why}" for why in blocks.get(n, []) + missing]
+        if n not in done and status in ("BLOCKED", "MISSING-REF", "UNRESOLVED"):
+            problems += [f"EP {ep_no} IMG-{n:02d}: {why}" for why in blocks.get(n, []) + missing +
+                         (a.reasons if a.state in ("BLOCKED", "UNRESOLVED") else [])]
     if routing_json:
         print(f"\n  EP-{ep_no:02d} ROUTING JSON")
         for n in sorted(items):
-            status = plan_status(plans[n], done, blocks, statuses)[0]
+            status = plan_status(plans[n], done, blocks, statuses, audit)[0]
             print(json.dumps(routing_record(plans[n], ep, items[n], status, statuses), ensure_ascii=False))
     return problems
 
 
-def preflight(base, batch, library):
-    """Show every routing manifest, then stop before browser startup on any unresolvable reference."""
-    problems, needed = [], set()
+def clear_transactions(folder, images):
+    """--resubmit: the owner allows one new generation for these images; forget their unresolved submissions."""
+    state = load_routing_state(folder)
+    if not state or not state.get("transactions"):
+        return []
+    keys = [f"IMG-{n:02d}" for n in sorted(images) if f"IMG-{n:02d}" in state["transactions"]]
+    for key in keys:
+        del state["transactions"][key]
+    if keys:
+        atomic(folder / ROUTING_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
+    return keys
+
+
+def preflight(base, batch, library, resubmit=None):
+    """Show every routing manifest, then stop before browser startup on any unresolvable reference, any earlier
+    submission without a saved result, or any owner image that cannot be used."""
+    problems, needed, audits = [], set(), {}
+    statuses = library.statuses()
     for path, items, plans, ep in batch:
         folder, layout, notes, dir_problem = resolve_episode_dir(base, path)
         ep_no = extract_episode_number(path.stem)
         if dir_problem:
             problems.append(f"EP {ep_no}: {dir_problem}")
-        # Same rule as the run itself: invalid files and dHash duplicates are regenerated.
-        pending = set(inventory(folder, items)[1]) if folder.is_dir() and not dir_problem else set(items)
-        blocks = effective_blocks(plans, set(items) - pending)
-        for n in sorted(pending):
+        # The same audit as the run itself: invalid, duplicate and stale files are generated again.
+        try:
+            audit = (audit_outputs(folder, ep, plans, items, statuses, deep=True,
+                                   resubmit=(resubmit or {}).get(ep_no, ()))
+                     if folder.is_dir() and not dir_problem else {n: OutputAudit(n, "MISSING") for n in items})
+        except StateFileError as exc:
+            problems.append(f"EP {ep_no}: {exc}")
+            audit = {n: OutputAudit(n, "BLOCKED", ["the episode state file cannot be read"]) for n in items}
+        audits[path] = audit
+        done = {n for n, a in audit.items() if a.done}
+        blocks = effective_blocks(plans, done)
+        for n in sorted(set(items) - done):
             problems += [f"EP {ep_no} IMG-{n:02d}: {why}" for why in blocks.get(n, [])]
+            if audit[n].state in ("UNRESOLVED", "BLOCKED"):
+                problems += [f"EP {ep_no} IMG-{n:02d} {audit[n].state}: {why}" for why in audit[n].reasons]
             needed.update(plans[n].assets)
     if needed:
         problem = library.directory_problem()
         problems += [problem] if problem else library.verify(sorted(needed))
-    statuses = {key: library.verified.get(key) or library.check(key) for key in REFERENCE_ASSETS}
+    statuses = library.statuses()
     for path, items, plans, ep in batch:
         folder, layout, _, _ = resolve_episode_dir(base, path)
-        pending = set(inventory(folder, items)[1]) if folder.is_dir() else set(items)
-        done = set(items) - pending
+        audit = audits[path]
+        done = {n for n, a in audit.items() if a.done}
         log(f"EP-{extract_episode_number(path.stem):02d} ROUTING MANIFEST")
-        for line in manifest_lines(ep, plans, done, effective_blocks(plans, done), statuses, folder, layout):
+        for line in manifest_lines(ep, plans, done, effective_blocks(plans, done), statuses, folder, layout, audit):
             log("  " + line)
     if problems:
         raise ValueError("Batch stopped before browser startup. Reference problems:\n" + "\n".join(problems))
@@ -5587,7 +6655,7 @@ def preflight(base, batch, library):
             ", ".join(library.verified[k].name for k in sorted(needed)))
 
 
-async def live(base, plans, profile=None, library=None):
+async def live(base, plans, profile=None, library=None, resubmit=None):
     cfg = load_config(base / "config.json")
     default_profile = (base / cfg["brave_chatgpt_profile_dir"]).resolve()
     selected = base / "brave_profiles" / profile if profile else default_profile
@@ -5611,9 +6679,21 @@ async def live(base, plans, profile=None, library=None):
             folder = prepare(base, path, items)
             log(f"Folder 2 current episode images: {folder}")
             story = dict(story_md_name=path.name, story_topic=extract_story_topic_name(path))
-            scan = await asyncio.to_thread(inventory, folder, items, report=True)
-            if not scan[1]:
-                log(f"{folder.name}: all {len(items)} verified, skipped")
+            ep_no = extract_episode_number(path.stem)
+            again = (resubmit or {}).get(ep_no, ())
+            for key in await asyncio.to_thread(clear_transactions, folder, again):
+                log(f"{key}: --resubmit given; its unresolved earlier submission is cleared and one new generation "
+                    "is allowed")
+            # No early return before the input check: a fully populated folder is still audited.
+            statuses = await asyncio.to_thread(library.statuses)
+            scan = await asyncio.to_thread(audit_outputs, folder, ep, refplans, items, statuses, deep=True)
+            if all(a.done for a in scan.values()):
+                report_audit(folder, scan)
+                # Every image is saved and verified, so no submission of this episode is unresolved any more.
+                await asyncio.to_thread(settle_records, folder, ep, story, refplans, items, scan, statuses, {})
+                kept = sum(1 for a in scan.values() if a.state == "KEPT")
+                log(f"{folder.name}: all {len(items)} present and checked against the current inputs"
+                    + (f" ({kept} kept unchanged with the differences reported above)" if kept else "") + ", skipped")
                 continue
             if context is None:
                 from playwright.async_api import async_playwright
@@ -5630,8 +6710,8 @@ async def live(base, plans, profile=None, library=None):
             await pages[0].bring_to_front()
             log("TAB-1 and TAB-2 opened in the same Brave context.")
             await episode(context, cfg, folder, items, cooldown, pages, preloaded=True, scan=scan,
-                          plans=refplans, library=library, ep=ep, story=story)
-            log(f"Complete: {folder.name} ({len(items)} verified)")
+                          plans=refplans, library=library, ep=ep, story=story, resubmit=again)
+            log(f"Complete: {folder.name} ({len(items)} saved and checked)")
 
 
 def main():
@@ -5643,7 +6723,16 @@ def main():
                         help="with --dry-run: also print one routing JSON record per image")
     parser.add_argument("--profile", metavar="NAME",
                         help="use ./brave_profiles/NAME on its own CDP port (default: config.json profile)")
+    parser.add_argument("--resubmit", metavar="EP:IMG", action="append", default=[],
+                        help="allow ONE new generation for an image whose earlier submission is unresolved, "
+                             "e.g. 40:19 (repeatable). Without it such an image is never sent again.")
     opt = parser.parse_args()
+    resubmit: Dict[int, set] = {}
+    for item in opt.resubmit:
+        m = re.fullmatch(r"\s*0*(\d{1,3})\s*:\s*(?:IMG[-_]?)?0*(\d{1,3})\s*", item, re.I)
+        if not m:
+            parser.error(f"--resubmit {item!r}: use EPISODE:IMAGE, for example 40:19")
+        resubmit.setdefault(int(m[1]), set()).add(int(m[2]))
     if opt.profile is not None and (not PROFILE_NAME_RE.fullmatch(opt.profile) or opt.profile.endswith(".") or os.path.isreserved(opt.profile)):
         parser.error("--profile NAME: letters, digits, '_', '.', '-' only (no paths)")
     if opt.routing_json and not opt.dry_run:
@@ -5673,7 +6762,8 @@ def main():
                 composed = message(n, items[n], refplans[n])
                 print(f"  FINAL IMG-{n:02d} chars={len(composed)} "
                       f"first160={composed[:160]!r} last140={composed[-140:]!r}")
-            problems += report_plans(base, path, items, refplans, ep, statuses, opt.routing_json)
+            problems += report_plans(base, path, items, refplans, ep, statuses, opt.routing_json,
+                                     resubmit.get(extract_episode_number(path.stem), ()))
     if opt.dry_run:
         total = sum(len(p) for _, p, _, _ in plans)
         refs = sum(len(rp[n].refs) for _, _, rp, _ in plans for n in rp)
@@ -5685,10 +6775,10 @@ def main():
         print(f"DRY RUN OK: {len(plans)} stories, {total} prompts, {refs} planned reference attachments, "
               "strict sequential order")
         return
-    preflight(base, plans, library)
+    preflight(base, plans, library, resubmit)
     prevent_windows_sleep(True)
     try:
-        asyncio.run(live(base, plans, opt.profile, library))
+        asyncio.run(live(base, plans, opt.profile, library, resubmit))
     finally:
         prevent_windows_sleep(False)
 
