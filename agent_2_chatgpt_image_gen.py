@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.22 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.23 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 V11.19: permanent dual-folder reference routing. Folder 1 is the read-only library in
@@ -36,15 +36,32 @@ instruction; input, source and ignored sizes never approve an output, a mandator
 heading sizes, and "Generate/Make/Output ... at WxH" demands that size unless hedged or a size in the scene; a
 replaced file is no approval of its geometry (approvals hold for the exact approved content), and a reference that
 changes on disk during the run gets the next run's audit verdict before it is uploaded.
+V11.23: permanent references are a versioned, data-driven registry (built in, or wg_reference_registry.json beside the
+agent): ghost phases (P01 = the owner's existing three references, P02-P04 registered and disabled until their files
+are supplied and approved), each one identity with G01 SILENT_WATCHER, G02 FURIOUS_ATTACK and G03 FULL_BODY, and
+thumbnail designs A-J (A, B, C enabled). WEBP, PNG, JPG and JPEG are read everywhere; a file is used only when its
+exact SHA-256, format and size are an approved variant (never for its name; --approve-asset approves an export).
+Every story gets one ghost phase and one thumbnail design, OWNER-selected or least recently used (persistent SQLite
+history, no immediate repetition, no episode rotation, nothing random), reserved atomically before its prompts are
+written (--reserve prints the writer handoff) and adopted by retries, restarts, renumbering and the shared Hindi and
+English artwork. An episode is bound to its phase: no other phase is ever resolved, cached or uploaded. A story in the
+manifest workflow follows its approved routing manifest (wg.routing/1) exactly and never falls back to the prose.
+Uploads pass one hard allowlist in both upload paths (the locked phase's views, the reserved poster for the
+thumbnail only, strictly earlier verified episode images) and send the exact verified bytes; the composer must be
+provably empty first (only the agent's own leftovers are cleared); attachments are accepted only by byte-identical
+previews in order, and the request is revalidated right before Send. More references than the verified attachment
+capacity (default 5) block with CAPACITY_EXCEEDED; nothing is truncated, dropped or substituted.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import collections
+import copy
 import ctypes
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -56,14 +73,14 @@ import tempfile
 import time
 import urllib.request
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 
-VERSION = "V11.22"
+VERSION = "V11.23"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -508,17 +525,19 @@ ASSET_ROLE = {
 }
 ASSET_USE = {
     # Ghost files: the planner words these per scene (_g01_use, _g02_use, G03_USE); never garment or hairstyle.
-    "ghost_silent": "the approved WO GALI ghost's canonical facial identity: face, eyes, skin, forehead veins and "
-                    "facial anatomy",
-    "ghost_furious": "the approved WO GALI ghost's furious-state facial anatomy and teeth",
-    "ghost_full_body": "the approved ghost body proportions, silhouette, hair length and posture, never its black garment",
+    "ghost_silent": "the approved WO GALI ghost's quiet facial identity only: long narrow gaunt face, cold blue-grey "
+                    "skin, pale amber eyes, forehead veins, the dark mark on her anatomical left cheek and facial "
+                    "proportions",
+    "ghost_furious": "the approved WO GALI ghost's attack mouth and teeth only",
+    "ghost_full_body": "the approved ghost's body proportions, tall narrow silhouette, long thin limbs and hair length "
+                       "only; never its black garment, neutral feet, pose or background",
     "poster_98": "thumbnail composition, framing, scale contrast and lighting only",
     "poster_95": "thumbnail composition, framing, scale contrast and lighting only",
     "poster_download_1": "thumbnail composition, framing, scale contrast and lighting only",
 }
 REFERENCE_MIN_SIDE = 64
-# A registered asset may exist as its exact name or as one PNG/JPG/JPEG variant of the same stem.
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg")
+# V11.23: a registered asset may exist as WEBP, PNG, JPG or JPEG (see the registry below).
+IMAGE_EXTENSIONS = (".webp", ".png", ".jpg", ".jpeg")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_TRAILER = b"\0\0\0\0IEND\xae\x42\x60\x82"
 
@@ -567,34 +586,604 @@ def image_header(data):
     return "not a PNG or JPEG file"
 
 
-class AssetStatus:
-    """Availability of one registered permanent reference image. name is the file actually used."""
+# ── V11.23: data-driven permanent reference registry (Folder 1) ──────────────────────────────────────────────────
+# One phase is one WO GALI ghost identity with three complementary views of that same identity (G01 quiet face, G02
+# attack expression, G03 full body); one thumbnail design is one composition poster. Phases and designs are data: a
+# new one is added in wg_reference_registry.json beside the agent, never in this code. Registered (listed), approved
+# (an approved content hash exists for it), verified (the local file is exactly approved content) and enabled (the
+# owner enabled it and every file of it verified) are distinct states.
+REGISTRY_FILE = "wg_reference_registry.json"
+REGISTRY_SCHEMA_VERSION = "wg.registry/1"
+REGISTRY_FORMATS = {"webp": "WEBP", "png": "PNG", "jpg": "JPEG", "jpeg": "JPEG"}
+FORMAT_MIME = {"WEBP": "image/webp", "PNG": "image/png", "JPEG": "image/jpeg"}
+GHOST_VIEWS = ("G01", "G02", "G03")
+VIEW_KEY = {"G01": "ghost_silent", "G02": "ghost_furious", "G03": "ghost_full_body"}
+KEY_VIEW = {v: k for k, v in VIEW_KEY.items()}
+VIEW_TITLE = {"G01": "SILENT_WATCHER", "G02": "FURIOUS_ATTACK", "G03": "FULL_BODY"}
+# Designs A, B and C keep their V11.19 keys, so completed images keep their recorded input fingerprints.
+LEGACY_DESIGN_KEYS = {"A": "poster_98", "B": "poster_95", "C": "poster_download_1"}
+# An export suffix appended directly to an approved stem ("...SILENT_WATCHER(20261231-083211).webp", "(8)",
+# "download (1)(9).webp"). The "(1)" of "download (1)" is part of that stem: it follows a space.
+EXPORT_SUFFIX_RE = re.compile(r"\((?:[0-9]{1,4}|[0-9]{8}-[0-9]{6})\)")
+PHASE_ID_RE = re.compile(r"P[0-9]{2,}")
+DESIGN_ID_RE = re.compile(r"[A-Z][A-Z0-9_]{0,15}")
+RATING_RE = re.compile(r"[0-9]{1,2}\.[0-9]{1,2}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_OWNER_EVIDENCE = "owner order V11.23 (supplied reference evidence)"
 
-    def __init__(self, key, name, path, ok, reason="", fmt="", width=0, height=0, size=0, stamp=None, note=""):
+DEFAULT_REGISTRY = {
+    "schema_version": REGISTRY_SCHEMA_VERSION,
+    "revision": 1,
+    "reference_root": "The Nun/MASTER PROUMPT AND EXTREME_DARK_HORROR",
+    "supported_extensions": ["webp", "png", "jpg", "jpeg"],
+    "default_max_attachments": 5,
+    "verified_capacity": None,
+    "selection": {"ghost_mode": "AUTO", "thumbnail_mode": "AUTO", "strategy": "LEAST_RECENTLY_USED",
+                  "avoid_consecutive_repetition": True},
+    "phases": {
+        "P01": {
+            "identity_id": "WO_GALI_P01", "enabled": True,
+            "approval": _OWNER_EVIDENCE + ": the owner's existing three approved WO GALI references are Phase 01",
+            "views": {
+                "G01": {"file": "WO_GALI_PHASE_01_GHOST_01_SILENT_WATCHER.webp",
+                        "aliases": ["WO_GALI_GHOST_01_SILENT_WATCHER"],
+                        "variants": [{"sha256": "79b394662996c9e7eae46a88ecc107809a502b4993ebc6f61247dc3ec23290a1",
+                                      "width": 1080, "height": 1920, "format": "WEBP",
+                                      "approval": _OWNER_EVIDENCE + " G01 WO_GALI_GHOST_01_SILENT_WATCHER"
+                                                  "(20261231-083211).webp"}]},
+                "G02": {"file": "WO_GALI_PHASE_01_GHOST_02_FURIOUS_ATTACK.webp",
+                        "aliases": ["WO_GALI_GHOST_02_FURIOUS_ATTACK"],
+                        "variants": [{"sha256": "0de6c3c0dbdd0298e6ed9e12282624111a52669d80373f5ea5e017c05b82a70a",
+                                      "width": 1080, "height": 1920, "format": "WEBP",
+                                      "approval": _OWNER_EVIDENCE + " G02 WO_GALI_GHOST_02_FURIOUS_ATTACK(8).webp"}]},
+                "G03": {"file": "WO_GALI_PHASE_01_GHOST_03_FULL_BODY.webp",
+                        "aliases": ["WO_GALI_GHOST_03_FULL_BODY"],
+                        "variants": [{"sha256": "e7c699c3b29e1e7486488359fe399329e9254bce20b4e0b1241b7fc837088687",
+                                      "width": 941, "height": 1672, "format": "WEBP",
+                                      "approval": _OWNER_EVIDENCE + " G03 WO_GALI_GHOST_03_FULL_BODY"
+                                                  "(20261231-083216).webp"}]}}},
+        **{pid: {"identity_id": f"WO_GALI_{pid}", "enabled": False, "approval": "",
+                 "views": {view: {"file": f"WO_GALI_PHASE_{pid[1:]}_GHOST_{view[1:]}_{VIEW_TITLE[view]}.webp",
+                                  "aliases": [], "variants": []} for view in GHOST_VIEWS}}
+           for pid in ("P02", "P03", "P04")},
+    },
+    "thumbnail_designs": {
+        "A": {"file": "GPT RATING 9.8The Nun.webp", "rating": "9.8", "enabled": True,
+              "approval": _OWNER_EVIDENCE + " Design A GPT RATING 9.8The Nun(9).webp",
+              "variants": [{"sha256": "48d9b6d58841368a028b15a397148c038e665753fa816eefce0eb7cb77cb3bd1",
+                            "width": 954, "height": 1697, "format": "WEBP",
+                            "approval": _OWNER_EVIDENCE + " Design A"}],
+              "composition": "a dominant cold upper portrait over a smaller warm lower scene: dramatic scale contrast, "
+                             "a strong vertical silhouette and separated warm and cold lighting"},
+        "B": {"file": "GPT RATING 9.5 download.webp", "rating": "9.5", "enabled": True,
+              "approval": _OWNER_EVIDENCE + " Design B GPT RATING 9.5 download(7).webp",
+              "variants": [{"sha256": "6254f4d5c52ec94c01b6252e9a9b83a18010fd4ec47b4f3f9f617a49094da3a9",
+                            "width": 736, "height": 1043, "format": "WEBP",
+                            "approval": _OWNER_EVIDENCE + " Design B"}],
+              "composition": "deep symmetrical architectural framing around a central illuminated subject: an arched "
+                             "visual structure, a dark threatening presence above, layered depth and controlled light"},
+        "C": {"file": "download (1).webp", "rating": None, "enabled": True,
+              "approval": _OWNER_EVIDENCE + " Design C download (1)(9).webp",
+              "variants": [{"sha256": "7c2dc61da18aff45c09d63ea6d5e9e1dd1548dcf57bfdc509a6ffe30ec49adc0",
+                            "width": 736, "height": 1104, "format": "WEBP",
+                            "approval": _OWNER_EVIDENCE + " Design C"}],
+              "composition": "layered foreground and background subjects: an imposing upper presence over a smaller "
+                             "environmental layer, a dramatic visual hierarchy and strong separation of scales"},
+        **{d: {"file": f"GPT RATING {r}.webp", "rating": r, "enabled": False, "approval": "", "variants": [],
+               "composition": ""}
+           for d, r in (("D", "9.9"), ("E", "9.7"), ("F", "9.6"), ("G", "9.4"), ("H", "9.3"), ("I", "9.2"),
+                        ("J", "9.1"))},
+    },
+}
+
+
+def _nfc(text):
+    import unicodedata
+    return unicodedata.normalize("NFC", text)
+
+
+def _stem_ext(name):
+    stem, dot, ext = name.rpartition(".")
+    return (stem, ext.lower()) if dot else (name, "")
+
+
+def strict_json_loads(raw, what="JSON"):
+    """JSON with no duplicate keys, no NaN/Infinity and no float where an integer may be meant (the caller's type
+    checks then reject floats). Raises ValueError with the exact problem."""
+    def pairs(items):
+        out = {}
+        for key, value in items:
+            if key in out:
+                raise ValueError(f"{what}: duplicate key {key!r}")
+            out[key] = value
+        return out
+
+    def constant(name):
+        raise ValueError(f"{what}: invalid numeric value {name}")
+    try:
+        return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{what}: {exc}") from None
+
+
+def canonical_json(obj):
+    """Deterministic serialization for structured hashes: sorted keys, no whitespace, UTF-8."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def canonical_sha256(obj):
+    return hashlib.sha256(canonical_json(obj)).hexdigest()
+
+
+class RegistryAsset:
+    """One registered permanent image: a ghost view of one phase or a thumbnail design poster."""
+
+    def __init__(self, asset_id, kind, key, file, *, phase=None, view=None, identity=None, design=None, rating=None,
+                 aliases=(), variants=(), enabled=False, approval="", composition="", directory=""):
+        self.asset_id, self.kind, self.key, self.file = asset_id, kind, key, _nfc(file)
+        self.phase, self.view, self.identity = phase, view, identity
+        self.design, self.rating, self.composition = design, rating, composition
+        self.aliases = [_nfc(a) for a in aliases]
+        self.variants = [dict(v) for v in variants]
+        self.enabled, self.approval, self.directory = bool(enabled), approval, directory
+        self.revision = 0
+
+    @property
+    def stem(self):
+        return _stem_ext(self.file)[0]
+
+    def record(self):
+        return {"asset_id": self.asset_id, "registry_revision": self.revision, "kind": self.kind,
+                "phase": self.phase, "identity": self.identity, "view": self.view, "design": self.design,
+                "rating": self.rating, "visual_role": ASSET_ROLE.get(self.key, self.kind), "canonical_file": self.file,
+                "aliases": list(self.aliases), "variants": list(self.variants), "approval": self.approval,
+                "enabled": self.enabled, "composition": self.composition or None, "directory": self.directory}
+
+
+class Registry:
+    """The validated runtime registry: phases, designs and selection defaults."""
+
+    def __init__(self, data, source="built-in"):
+        self.source = source
+        problems = validate_registry_data(data)
+        if problems:
+            raise ValueError(f"{source}: invalid reference registry:\n  " + "\n  ".join(problems))
+        self.data = data
+        self.revision = data["revision"]
+        self.root = data["reference_root"]
+        self.extensions = [e.lower() for e in data["supported_extensions"]]
+        self.default_max_attachments = data["default_max_attachments"]
+        self.verified_capacity = data["verified_capacity"]
+        self.selection = dict(data["selection"])
+        self.phases: Dict[str, Dict] = {}
+        self.designs: Dict[str, RegistryAsset] = {}
+        self.assets: Dict[str, RegistryAsset] = {}
+        for pid in sorted(data["phases"], key=_natural_key):
+            p = data["phases"][pid]
+            views = {}
+            for view in GHOST_VIEWS:
+                v = p["views"][view]
+                v = {"file": v} if isinstance(v, str) else v
+                asset = RegistryAsset(f"{pid}.{view}", "PHASE_VIEW", VIEW_KEY[view], v["file"], phase=pid, view=view,
+                                      identity=p["identity_id"], aliases=v.get("aliases", []),
+                                      variants=v.get("variants", []), enabled=p.get("enabled", False),
+                                      approval=v.get("approval", p.get("approval", "")),
+                                      directory=p.get("directory", ""))
+                asset.revision = self.revision
+                views[view] = asset
+                self.assets[asset.asset_id] = asset
+            self.phases[pid] = {"identity": p["identity_id"], "enabled": bool(p.get("enabled", False)),
+                                "approval": p.get("approval", ""), "views": views,
+                                "excluded_designs": list(p.get("excluded_designs", []))}
+        for did in sorted(data["thumbnail_designs"], key=_natural_key):
+            d = data["thumbnail_designs"][did]
+            d = {"file": d} if isinstance(d, str) else d
+            key = LEGACY_DESIGN_KEYS.get(did, f"poster_design_{did}")
+            asset = RegistryAsset(f"DESIGN.{did}", "POSTER", key, d["file"], design=did, rating=d.get("rating"),
+                                  aliases=d.get("aliases", []), variants=d.get("variants", []),
+                                  enabled=d.get("enabled", False), approval=d.get("approval", ""),
+                                  composition=d.get("composition", ""), directory=d.get("directory", ""))
+            asset.revision = self.revision
+            self.designs[did] = asset
+            self.assets[asset.asset_id] = asset
+
+    def poster_key(self, design):
+        return self.designs[design].key if design in self.designs else None
+
+    def design_of_key(self, key):
+        return next((d for d, a in self.designs.items() if a.key == key), None)
+
+    def view_asset(self, phase, key):
+        p = self.phases.get(phase)
+        return p["views"][KEY_VIEW[key]] if p is not None and key in KEY_VIEW else None
+
+    def asset_for_key(self, key, phase=None):
+        """The registry asset behind a plan key: a ghost view of the given phase, or a design poster."""
+        if key in KEY_VIEW:
+            return self.view_asset(phase, key)
+        design = self.design_of_key(key)
+        return self.designs.get(design) if design else None
+
+
+def _natural_key(text):
+    return [int(t) if t.isdigit() else t for t in re.split(r"([0-9]+)", str(text))]
+
+
+def validate_registry_data(data):
+    """Strict structural check of a registry document (every problem is listed; nothing is coerced)."""
+    out = []
+
+    def is_int(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    if not isinstance(data, dict):
+        return ["the registry must be a JSON object"]
+    allowed = {"schema_version", "revision", "reference_root", "supported_extensions", "default_max_attachments",
+               "verified_capacity", "selection", "phases", "thumbnail_designs"}
+    for key in sorted(set(data) - allowed):
+        out.append(f"unknown field {key!r}")
+    for key in sorted(allowed - set(data)):
+        out.append(f"missing field {key!r}")
+    if out:
+        return out
+    if data["schema_version"] != REGISTRY_SCHEMA_VERSION:
+        out.append(f"schema_version must be {REGISTRY_SCHEMA_VERSION!r}")
+    if not is_int(data["revision"]) or data["revision"] < 1:
+        out.append("revision must be a positive integer")
+    root = data["reference_root"]
+    if (not isinstance(root, str) or not root.strip() or root.startswith(("/", "\\")) or ":" in root or
+            any(part in ("", ".", "..") for part in re.split(r"[\\/]", root))):
+        out.append("reference_root must be a relative path inside the automation directory (no '..', no drive)")
+    exts = data["supported_extensions"]
+    if (not isinstance(exts, list) or not exts or len(set(exts)) != len(exts) or
+            any(not isinstance(e, str) or e.lower() not in REGISTRY_FORMATS for e in exts)):
+        out.append(f"supported_extensions must be a list of distinct values from {sorted(REGISTRY_FORMATS)}")
+    if not is_int(data["default_max_attachments"]) or not 1 <= data["default_max_attachments"] <= 5:
+        out.append("default_max_attachments must be an integer from 1 to 5 (a higher capacity applies only with "
+                   "verification evidence recorded by --probe-capacity)")
+    if data["verified_capacity"] is not None:
+        out.append("verified_capacity must be null: verified capacity is evidence recorded in the agent state by "
+                   "--probe-capacity for one browser, profile, account, interface, model and upload method")
+    sel = data["selection"]
+    if not isinstance(sel, dict) or set(sel) != {"ghost_mode", "thumbnail_mode", "strategy",
+                                                 "avoid_consecutive_repetition"}:
+        out.append("selection must have exactly ghost_mode, thumbnail_mode, strategy, avoid_consecutive_repetition")
+    else:
+        if sel["ghost_mode"] not in ("AUTO", "OWNER") or sel["thumbnail_mode"] not in ("AUTO", "OWNER"):
+            out.append("selection ghost_mode and thumbnail_mode must be AUTO or OWNER")
+        if sel["strategy"] != "LEAST_RECENTLY_USED":
+            out.append("selection strategy must be LEAST_RECENTLY_USED")
+        if not isinstance(sel["avoid_consecutive_repetition"], bool):
+            out.append("selection avoid_consecutive_repetition must be true or false")
+
+    def check_file(where, value, extensions):
+        record = {"file": value} if isinstance(value, str) else value
+        if not isinstance(record, dict):
+            out.append(f"{where}: must be a filename or an object")
+            return
+        extra = set(record) - {"file", "aliases", "variants", "approval", "rating", "enabled", "composition",
+                               "directory"}
+        if extra:
+            out.append(f"{where}: unknown field(s) {sorted(extra)}")
+        name = record.get("file")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name or ":" in name:
+            out.append(f"{where}: file must be a plain filename")
+            return
+        stem, ext = _stem_ext(name)
+        if not stem or ext not in REGISTRY_FORMATS:
+            out.append(f"{where}: {name!r} needs one of the extensions {sorted(REGISTRY_FORMATS)}")
+        aliases = record.get("aliases", [])
+        if not isinstance(aliases, list) or any(not isinstance(a, str) or not a.strip() or "/" in a or "\\" in a
+                                                for a in aliases):
+            out.append(f"{where}: aliases must be a list of filename stems")
+        directory = record.get("directory", "")
+        if directory and (not isinstance(directory, str) or any(p in ("", ".", "..") for p in re.split(r"[\\/]",
+                                                                                                        directory)) or
+                          ":" in directory or directory.startswith(("/", "\\"))):
+            out.append(f"{where}: directory must be a relative subdirectory of reference_root")
+        for i, v in enumerate(record.get("variants", []) if isinstance(record.get("variants", []), list) else [None]):
+            if not isinstance(v, dict) or set(v) - {"sha256", "width", "height", "format", "approval"} or \
+                    not isinstance(v.get("sha256"), str) or not SHA256_RE.fullmatch(v["sha256"]) or \
+                    not is_int(v.get("width")) or not is_int(v.get("height")) or v["width"] < 1 or v["height"] < 1 or \
+                    v.get("format") not in FORMAT_MIME or not isinstance(v.get("approval", ""), str):
+                out.append(f"{where}: variant {i + 1} needs sha256 (64 lowercase hex), width, height (positive "
+                           f"integers), format (WEBP, PNG or JPEG) and an approval text")
+
+    phases = data["phases"]
+    if not isinstance(phases, dict) or not phases:
+        out.append("phases must be a non-empty object")
+    else:
+        for pid, p in phases.items():
+            if not PHASE_ID_RE.fullmatch(pid):
+                out.append(f"phase {pid!r}: the identifier must look like P01")
+            if not isinstance(p, dict) or set(p) - {"identity_id", "enabled", "views", "approval", "directory",
+                                                    "excluded_designs"}:
+                out.append(f"phase {pid}: unknown or missing fields")
+                continue
+            if not isinstance(p.get("identity_id"), str) or not ID_RE.fullmatch(p["identity_id"]):
+                out.append(f"phase {pid}: identity_id must be an identifier")
+            if not isinstance(p.get("enabled", False), bool):
+                out.append(f"phase {pid}: enabled must be true or false")
+            views = p.get("views")
+            if not isinstance(views, dict) or set(views) != set(GHOST_VIEWS):
+                out.append(f"phase {pid}: views must be exactly G01, G02 and G03")
+                continue
+            for view in GHOST_VIEWS:
+                check_file(f"phase {pid} {view}", views[view], data["supported_extensions"])
+        identities = [p.get("identity_id") for p in phases.values() if isinstance(p, dict)]
+        if len(set(identities)) != len(identities):
+            out.append("two phases share one identity_id")
+    designs = data["thumbnail_designs"]
+    if not isinstance(designs, dict) or not designs:
+        out.append("thumbnail_designs must be a non-empty object")
+    else:
+        ratings = []
+        for did, d in designs.items():
+            if not DESIGN_ID_RE.fullmatch(did):
+                out.append(f"design {did!r}: the identifier must be an upper-case letter followed by upper-case "
+                           "letters, digits or '_' (A, J, K2, AA)")
+            check_file(f"design {did}", d, data["supported_extensions"])
+            if isinstance(d, dict):
+                rating = d.get("rating")
+                if rating is not None and (not isinstance(rating, str) or not RATING_RE.fullmatch(rating)):
+                    out.append(f"design {did}: rating must be an exact decimal string such as \"9.8\" or null")
+                elif rating is not None:
+                    ratings.append(rating)
+                if not isinstance(d.get("enabled", False), bool):
+                    out.append(f"design {did}: enabled must be true or false")
+        if len(set(ratings)) != len(ratings):
+            out.append("two designs share one rating string; a rating names exactly one design")
+    owners = {}
+    for where, value in ([(f"phase {pid} {v}", p["views"][v]) for pid, p in (phases or {}).items()
+                          if isinstance(p, dict) and isinstance(p.get("views"), dict) for v in p["views"]] +
+                         [(f"design {d}", v) for d, v in (designs or {}).items()]):
+        for v in (value.get("variants") or []) if isinstance(value, dict) else []:
+            sha = v.get("sha256") if isinstance(v, dict) else None
+            if isinstance(sha, str):
+                if sha in owners and owners[sha] != where:
+                    out.append(f"{where} and {owners[sha]} approve the same content {sha[:12]}…; one approved image "
+                               "belongs to exactly one registry asset")
+                owners.setdefault(sha, where)
+    names = {}
+    for where, value in ([(f"phase {pid} {v}", p["views"][v]) for pid, p in (phases or {}).items()
+                          if isinstance(p, dict) and isinstance(p.get("views"), dict) for v in p["views"]] +
+                         [(f"design {d}", v) for d, v in (designs or {}).items()]):
+        record = {"file": value} if isinstance(value, str) else value if isinstance(value, dict) else {}
+        for stem in [_stem_ext(str(record.get("file", "")))[0]] + list(record.get("aliases", []) or []):
+            folded = _nfc(str(stem)).casefold()
+            if folded in names and names[folded] != where:
+                out.append(f"{where} and {names[folded]} both claim the filename stem {stem!r}")
+            names.setdefault(folded, where)
+    return out
+
+
+def load_registry(base):
+    """The registry file beside the agent, else the built-in V11.23 registry (DEFAULT_REGISTRY)."""
+    path = Path(base) / REGISTRY_FILE
+    if not path.exists():
+        return Registry(DEFAULT_REGISTRY)
+    if path.is_symlink() or path.is_junction() or not path.is_file():
+        raise ValueError(f"{path}: the registry must be a regular file")
+    return Registry(strict_json_loads(path.read_text(encoding="utf-8-sig"), path.name), path.name)
+
+
+def webp_header(data):
+    """('WEBP', width, height, animated) from the RIFF container, or the reason it is invalid."""
+    if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return "not a WebP file"
+    if int.from_bytes(data[4:8], "little") + 8 != len(data):
+        return "WebP is truncated or has trailing data (RIFF size does not match the file)"
+    pos, width, height, animated, image = 12, None, None, False, False
+    while pos + 8 <= len(data):
+        tag, length = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], "little")
+        body = data[pos + 8:pos + 8 + length]
+        if len(body) != length:
+            return "WebP chunk is truncated"
+        if tag == b"VP8X":
+            if length < 10:
+                return "WebP VP8X header is damaged"
+            animated = animated or bool(body[0] & 0x02)
+            width, height = 1 + int.from_bytes(body[4:7], "little"), 1 + int.from_bytes(body[7:10], "little")
+        elif tag == b"VP8 ":
+            if length < 10 or body[3:6] != b"\x9d\x01\x2a":
+                return "WebP VP8 frame header is damaged"
+            image = True
+            if width is None:
+                width, height = (int.from_bytes(body[6:8], "little") & 0x3FFF,
+                                 int.from_bytes(body[8:10], "little") & 0x3FFF)
+        elif tag == b"VP8L":
+            if length < 5 or body[0] != 0x2F:
+                return "WebP VP8L header is damaged"
+            image = True
+            if width is None:
+                bits = int.from_bytes(body[1:5], "little")
+                width, height = (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        elif tag in (b"ANIM", b"ANMF"):
+            animated = True
+        pos += 8 + length + (length & 1)
+    if pos != len(data):
+        return "WebP chunk structure is damaged"
+    if not image and not animated:
+        return "WebP holds no image data"
+    if not width or not height:
+        return "WebP has no frame size"
+    return "WEBP", width, height, animated
+
+
+def png_is_animated(data):
+    """True for an APNG (an acTL chunk before the image data)."""
+    pos = 8
+    while pos + 8 <= len(data):
+        length, tag = int.from_bytes(data[pos:pos + 4], "big"), data[pos + 4:pos + 8]
+        if tag == b"acTL":
+            return True
+        if tag in (b"IDAT", b"IEND"):
+            return False
+        pos += 12 + length
+    return False
+
+
+def reference_header(data):
+    """Standard-library format check of a permanent reference: (format, width, height, animated) or a reason."""
+    if data[:4] == b"RIFF":
+        return webp_header(data)
+    head = image_header(data)
+    if isinstance(head, str):
+        return "not a WebP, PNG or JPEG file" if head == "not a PNG or JPEG file" else head
+    fmt, w, h = head
+    return fmt, w, h, png_is_animated(data) if fmt == "PNG" else False
+
+
+def decode_reference(data, fmt, width, height):
+    """Full decode with Pillow: '' when the image decodes completely as one still frame of the header's size, else the
+    reason (also when Pillow has no decoder for the format)."""
+    try:
+        from PIL import Image, features
+    except ImportError:
+        return "Pillow is not installed (full image decoding unavailable)"
+    if fmt == "WEBP" and not features.check("webp"):
+        return "this Pillow build has no WebP decoder"
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            if im.format != fmt:
+                return f"decoder reports {im.format}, not {fmt}"
+            if getattr(im, "is_animated", False) or getattr(im, "n_frames", 1) != 1:
+                return "animated images are not permanent references"
+            im.verify()
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            if im.size != (width, height):
+                return f"decoded size {im.size[0]}x{im.size[1]} differs from the header {width}x{height}"
+    except Exception as exc:                                   # damaged, truncated or unsupported data
+        return f"cannot be decoded ({type(exc).__name__}: {short_err(exc)})"
+    return ""
+
+
+def unsafe_path_problem(path, root):
+    """'' when path is a plain regular file directly inside root (no link, junction, alternate data stream, hard link
+    or redirected ancestor), else the reason."""
+    path, root = Path(path), Path(root)
+    name = path.name
+    if ":" in name or name in ("", ".", ".."):
+        return f"{name!r} is not a plain file name (alternate data stream or path syntax)"
+    try:
+        if path.parent.resolve(strict=True) != root.resolve(strict=True):
+            return f"{path} is not directly inside {root}"
+        for p in [path] + list(path.parents):
+            if p.is_symlink() or p.is_junction():
+                return f"{p} is a symbolic link or junction"
+            if p == root.parent:
+                break
+        st = path.lstat()
+    except OSError as exc:
+        return f"{path.name}: {short_err(exc)}"
+    import stat as stat_mod
+    if not stat_mod.S_ISREG(st.st_mode):
+        return f"{path.name} is not a regular file"
+    if st.st_nlink != 1:
+        return f"{path.name} has {st.st_nlink} hard links; a permanent or episode reference must have exactly one"
+    # Windows reports the on-disk letter case in realpath(); a case-only difference is no redirection.
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.abspath(path)):
+        return f"{path} is redirected to {os.path.realpath(path)}"
+    return ""
+
+
+class AssetStatus:
+    """Availability of one registered permanent image. name is the file actually used; ok means verified: the file
+    is exactly approved content (SHA-256 of an approved variant) with that variant's format and size."""
+
+    def __init__(self, key, name, path, ok, reason="", fmt="", width=0, height=0, size=0, stamp=None, note="",
+                 asset=None, sha256="", deep=False, variant=None):
         self.key, self.name, self.path, self.ok, self.reason = key, name, path, ok, reason
         self.fmt, self.width, self.height, self.size, self.stamp = fmt, width, height, size, stamp
-        self.registered, self.note = REFERENCE_ASSETS[key], note
+        self.asset, self.sha256, self.deep, self.variant = asset, sha256, deep, variant
+        self.registered = asset.file if asset is not None else REFERENCE_ASSETS.get(key, key)
+        self.note = note
+
+    @property
+    def asset_id(self):
+        return self.asset.asset_id if self.asset is not None else self.key
+
+    @property
+    def state(self):
+        if self.ok:
+            return "VERIFIED" if self.deep else "VERIFIED_HEADER"
+        return "UNAPPROVED" if self.reason.startswith("UNAPPROVED") else "INVALID"
 
     def describe(self):
         if not self.ok:
             return self.reason
-        text = f"READY ({self.fmt} {self.width}x{self.height}, {self.size / 1024:.0f} KiB)"
+        level = "decoded" if self.deep else "header-checked"
+        text = (f"READY ({self.fmt} {self.width}x{self.height}, {self.size / 1024:.0f} KiB, {level}, approved sha256 "
+                f"{self.sha256[:12]}…)")
         return text + (f"; {self.note}" if self.note else "")
 
 
+def load_approvals(base):
+    """Exact-content approvals recorded with --approve-asset ({} without a state database). Read-only."""
+    db = StateDB(base, readonly=True)
+    try:
+        return db.approvals()
+    finally:
+        db.close()
+
+
 class ReferenceLibrary:
-    """Read-only access to the six registered permanent images. Never creates, renames or writes."""
+    """Read-only access to the registered permanent images in Folder 1. Never creates, renames or writes.
+    V11.23: a library is bound to one ghost phase. Its plan keys ghost_silent, ghost_furious and ghost_full_body are
+    that phase's G01, G02 and G03 and nothing else, so an episode can never resolve, verify, cache or upload a view of
+    another phase. Thumbnail posters are shared by every phase. for_phase(p) is the same library bound to another
+    phase; its caches are keyed by registry asset id, so two phases never share an entry. phase=None: no ghost phase
+    is reserved (the ghost keys then resolve to nothing)."""
 
-    def __init__(self, base):
+    def __init__(self, base, registry=None, approvals=None, phase="P01"):
         self.base = Path(base)
-        self.root = reference_dir(self.base)
-        self.verified: Dict[str, AssetStatus] = {}
-        self.dhashes: Dict[str, int] = {}
+        self.registry = registry or REGISTRY
+        self.root = self.base / Path(self.registry.root)
+        self.approvals = load_approvals(self.base) if approvals is None else approvals
+        self.phase = phase
+        self.verified_ids: Dict[str, AssetStatus] = {}       # asset_id -> deep-verified status (shared by phases)
+        self.dhash_ids: Dict[str, int] = {}                   # asset_id -> dHash
+        self._listing: Dict[str, Optional[Tuple[List[str], Dict[str, List[str]]]]] = {}
 
-    def directory_problem(self):
-        root = self.root
-        if root.is_symlink() or root.is_junction():
-            return f"Refusing redirected reference directory {root}"
+    def for_phase(self, phase):
+        """This library bound to another phase (registry, approvals and the asset-id caches are shared)."""
+        lib = copy.copy(self)
+        lib.phase = phase
+        return lib
+
+    # plan keys of the bound phase
+    def keys(self):
+        return list(VIEW_KEY.values()) + [a.key for a in self.registry.designs.values()]
+
+    def asset(self, key):
+        return self.registry.asset_for_key(key, self.phase)
+
+    @property
+    def verified(self):
+        """{plan key: deep-verified status} of the bound phase's views and every poster."""
+        out = {}
+        for key in self.keys():
+            a = self.asset(key)
+            if a is not None and a.asset_id in self.verified_ids:
+                out[key] = self.verified_ids[a.asset_id]
+        return out
+
+    @property
+    def dhashes(self):
+        out = {}
+        for key in self.keys():
+            a = self.asset(key)
+            if a is not None and a.asset_id in self.dhash_ids:
+                out[key] = self.dhash_ids[a.asset_id]
+        return out
+
+    # Folder 1 itself
+    def directory_problem(self, directory=None):
+        root = Path(directory) if directory is not None else self.root
+        for p in (root, self.root):
+            if p.is_symlink() or p.is_junction():
+                return f"Refusing redirected reference directory {p}"
         if root.is_dir():
             return ""
         parent = root.parent
@@ -603,105 +1192,899 @@ class ReferenceLibrary:
             where = f"Directories inside {parent}: " + (" | ".join(nearby) if nearby else "(none)")
         else:
             nearby = sorted(p.name for p in self.base.iterdir()
-                            if p.is_dir() and re.search(r"nun|proum|prompt|horror", p.name, re.I))
+                            if p.is_dir() and re.search(r"nun|proum|prompt|horror", p.name, re.I)) \
+                if self.base.is_dir() else []
             where = f"Missing {parent}. Similar directories in {self.base}: " + (" | ".join(nearby) if nearby else "(none)")
         return f"Permanent reference directory not found: {root}. {where}"
 
+    def asset_dir(self, asset):
+        return self.root / Path(asset.directory) if asset.directory else self.root
+
+    def listing(self, directory):
+        key = str(directory)
+        if key not in self._listing:
+            try:
+                entries = os.listdir(directory)
+            except OSError:
+                self._listing[key] = None
+                return None
+            groups = collections.defaultdict(list)
+            for e in entries:
+                groups[_nfc(e).casefold()].append(e)
+            self._listing[key] = (entries, {k: v for k, v in groups.items() if len(v) > 1})
+        return self._listing[key]
+
+    def refresh(self):
+        """Forget the directory listings (a file was added or renamed since the last check)."""
+        self._listing.clear()
+
+    def approved_variants(self, asset):
+        return list(asset.variants) + list(self.approvals.get(asset.asset_id, []))
+
+    def candidates(self, asset):
+        """[(entry, how)] files that may hold this asset: the canonical stem, an approved alias stem, or either one
+        followed directly by an export suffix, with a supported extension (case of the extension ignored). Names are
+        compared after Unicode NFC normalization; the stem itself is compared exactly (case included)."""
+        found = self.listing(self.asset_dir(asset))
+        if found is None:
+            return []
+        entries, _ = found
+        stems = [(asset.stem, "canonical")] + [(a, "alias") for a in asset.aliases]
+        out = []
+        for entry in entries:
+            stem, ext = _stem_ext(_nfc(entry))
+            if ext not in self.registry.extensions:
+                continue
+            for cand, how in stems:
+                if stem == cand:
+                    out.append((entry, how))
+                    break
+                if stem.startswith(cand) and EXPORT_SUFFIX_RE.fullmatch(stem[len(cand):]):
+                    out.append((entry, how + "+export-suffix"))
+                    break
+        return out
+
+    def claims(self, entry, directory):
+        """Every registry asset whose stems match this directory entry (more than one is an ambiguity)."""
+        out = []
+        for asset in self.registry.assets.values():
+            if self.asset_dir(asset) == directory and any(e == entry for e, _ in self.candidates(asset)):
+                out.append(asset.asset_id)
+        return out
+
     @staticmethod
-    def variants(entries, name):
-        """Entries with exactly the registered stem and a PNG, JPG or JPEG extension (extension case ignored)."""
-        stem = name.rsplit(".", 1)[0]
-        return sorted(e for e in entries if "." in e and e.rsplit(".", 1)[0] == stem and
-                      "." + e.rsplit(".", 1)[1].lower() in IMAGE_EXTENSIONS)
+    def integrity_problem(entry, data):
+        """'' or why these bytes cannot be a permanent reference (signature, structure, format of the extension,
+        animation, size): checked before approval, so a damaged file is reported as damaged."""
+        head = reference_header(data)
+        if isinstance(head, str):
+            return head, None
+        fmt, width, height, animated = head
+        ext = _stem_ext(entry)[1]
+        if fmt != REGISTRY_FORMATS.get(ext):
+            return f"{fmt} data in a .{ext} file", head
+        if animated:
+            return "animated images are not permanent references", head
+        if min(width, height) < REFERENCE_MIN_SIDE:
+            return f"{width}x{height} is too small", head
+        return "", head
+
+    def check_asset(self, asset, *, deep=False):
+        """The status of one registry asset. Verified means: exactly one candidate file, a plain regular file inside
+        its registered directory, structurally valid (fully decoded when deep), and its exact SHA-256, format and size
+        are those of an approved variant. A file is never approved for its name."""
+        key = asset.key
+        directory = self.asset_dir(asset)
+        problem = self.directory_problem(directory)
+        if problem:
+            return AssetStatus(key, asset.file, directory / asset.file, False, "MISSING DIRECTORY", asset=asset)
+        listing = self.listing(directory)
+        if listing is None:
+            return AssetStatus(key, asset.file, directory / asset.file, False, "UNREADABLE DIRECTORY", asset=asset)
+        entries, collisions = listing
+        found = self.candidates(asset)
+        if not found:
+            stems = [s.casefold() for s in [asset.stem] + asset.aliases]
+            squash = lambda t: re.sub(r"[\s_\-]+", "", t.casefold())        # noqa: E731
+            folded = [e for e in entries if _stem_ext(_nfc(e))[0].casefold() in stems]
+            similar = [e for e in entries if e not in folded and _stem_ext(e)[1] in REGISTRY_FORMATS and
+                       re.sub(EXPORT_SUFFIX_RE, "", squash(_stem_ext(_nfc(e))[0])) in {squash(x) for x in stems}]
+            hint = f" Found different capitalization: {', '.join(map(repr, folded))}." if folded else ""
+            hint += f" Similar file name(s), not used: {', '.join(similar)}." if similar else ""
+            return AssetStatus(key, asset.file, directory / asset.file, False, "MISSING FILE." + hint, asset=asset)
+        notes, usable = [], []
+        approved = {v["sha256"]: v for v in self.approved_variants(asset)}
+        for entry, how in found:
+            group = collisions.get(_nfc(entry).casefold())
+            if group:
+                return AssetStatus(key, entry, directory / entry, False,
+                                   "CASE OR UNICODE COLLISION: " + " | ".join(map(repr, group)), asset=asset)
+            other = [a for a in self.claims(entry, directory) if a != asset.asset_id]
+            if other:
+                return AssetStatus(key, entry, directory / entry, False,
+                                   f"AMBIGUOUS: {entry!r} matches {asset.asset_id} and {', '.join(other)}", asset=asset)
+            path = directory / entry
+            problem = unsafe_path_problem(path, directory)
+            if problem:
+                notes.append(f"{entry}: {problem}")
+                continue
+            try:
+                stamp = fingerprint(path)
+                data = path.read_bytes()
+            except (OSError, ValueError) as exc:
+                notes.append(f"{entry}: unreadable ({short_err(exc)})")
+                continue
+            sha = hashlib.sha256(data).hexdigest()
+            bad, head = self.integrity_problem(entry, data)
+            variant = approved.get(sha)
+            if not bad and variant is not None and head[:3] != (variant["format"], variant["width"],
+                                                                variant["height"]):
+                bad = (f"{head[0]} {head[1]}x{head[2]} differs from its approved variant {variant['format']} "
+                       f"{variant['width']}x{variant['height']}")
+            usable.append((entry, how, path, stamp, data, sha, variant, bad, head))
+        winners = [u for u in usable if u[6] is not None and not u[7]]
+        exact = [u for u in winners if u[0] == asset.file]
+        if len(winners) > 1 and len(exact) == 1:
+            notes.append("AMBIGUITY WARNING: also found " + " | ".join(u[0] for u in winners if u is not exact[0]) +
+                         " (not used; the exact canonical file name wins)")
+            winners = exact
+        elif len(winners) > 1:
+            return AssetStatus(key, winners[0][0], winners[0][2], False,
+                               "AMBIGUOUS: " + " | ".join(u[0] for u in winners) + f" all hold approved content of "
+                               f"{asset.asset_id}; keep exactly one of them", asset=asset)
+        others = [u for u in usable if u not in winners]
+        if winners and others:
+            notes.append("ignored unapproved or invalid candidate(s): " + " | ".join(u[0] for u in others))
+        if not winners:
+            damaged = next((u for u in usable if u[7]), None)
+            if damaged is not None:
+                return AssetStatus(key, damaged[0], damaged[2], False, f"INVALID IMAGE: {damaged[7]}", asset=asset,
+                                   sha256=damaged[5])
+            if usable:
+                entry, how, path, stamp, data, sha, _, _, head = usable[0]
+                owner = next((a.asset_id for a in self.registry.assets.values() if a.asset_id != asset.asset_id and
+                              sha in {v["sha256"] for v in self.approved_variants(a)}), None)
+                if owner:
+                    return AssetStatus(key, entry, path, False,
+                                       f"DUPLICATE CONTENT: {entry} is byte-identical to the approved content of "
+                                       f"{owner}; one file is never shared by two registry assets", asset=asset,
+                                       sha256=sha)
+                return AssetStatus(key, entry, path, False,
+                                   f"UNAPPROVED: {entry} ({head[0]} {head[1]}x{head[2]}, sha256 {sha}) is not an "
+                                   f"approved variant of {asset.asset_id}; a file is never approved for its name. "
+                                   f"Approve this exact file with --approve-asset {asset.asset_id} after checking it",
+                                   asset=asset, sha256=sha)
+            return AssetStatus(key, found[0][0], directory / found[0][0], False,
+                               "INVALID FILE: " + "; ".join(notes), asset=asset)
+        entry, how, path, stamp, data, sha, variant, _, head = winners[0]
+        fmt, width, height, _ = head
+        if deep:
+            problem = decode_reference(data, fmt, width, height)
+            if problem:
+                return AssetStatus(key, entry, path, False, f"INVALID IMAGE: {problem}", asset=asset, sha256=sha)
+            if fingerprint(path) != stamp:
+                return AssetStatus(key, entry, path, False, "CHANGED WHILE BEING VERIFIED", asset=asset, sha256=sha)
+        if how != "canonical":
+            notes.append(f"resolved {how} variant file {entry} (canonical name {asset.file})")
+        return AssetStatus(key, entry, path, True, "", fmt, width, height, len(data), stamp, "; ".join(notes),
+                           asset=asset, sha256=sha, deep=deep, variant=variant)
+
+    def check_id(self, asset_id, *, deep=False):
+        return self.check_asset(self.registry.assets[asset_id], deep=deep)
+
+    def duplicate_problems(self, statuses):
+        """Two distinct registry assets holding the same bytes is an identity conflict: both are unusable."""
+        by_sha = collections.defaultdict(list)
+        for s in statuses:
+            if s.ok:
+                by_sha[s.sha256].append(s)
+        out = {}
+        for group in by_sha.values():
+            ids = sorted({s.asset_id for s in group})
+            if len(ids) > 1:
+                for s in group:
+                    out[s.asset_id] = f"DUPLICATE CONTENT: {s.name} is byte-identical to " + \
+                                      ", ".join(i for i in ids if i != s.asset_id)
+        return out
+
+    def all_statuses(self, *, deep=False):
+        """{asset_id: status} for every registered asset, with cross-asset duplicate content rejected."""
+        out = {aid: self.verified_ids.get(aid) or self.check_asset(a, deep=deep)
+               for aid, a in self.registry.assets.items()}
+        for aid, why in self.duplicate_problems(out.values()).items():
+            s = out[aid]
+            out[aid] = AssetStatus(s.key, s.name, s.path, False, why, asset=s.asset, sha256=s.sha256)
+        return out
+
+    def phase_state(self, phase, statuses=None):
+        """(active, problems) of one phase: the owner enabled it and its three views verified as three distinct files
+        of that one identity."""
+        p = self.registry.phases.get(phase)
+        if p is None:
+            return False, [f"phase {phase} is not registered"]
+        statuses = statuses or self.all_statuses()
+        problems = []
+        if not p["enabled"]:
+            problems.append(f"phase {phase} is registered but not enabled in the registry")
+        views = [statuses[p["views"][v].asset_id] for v in GHOST_VIEWS]
+        for view, s in zip(GHOST_VIEWS, views):
+            if not s.ok:
+                problems.append(f"{phase}.{view}: {s.reason}")
+        shas = [s.sha256 for s in views if s.ok]
+        if len(set(shas)) != len(shas):
+            problems.append(f"phase {phase}: two views are the same file")
+        return not problems, problems
+
+    def design_state(self, design, statuses=None):
+        a = self.registry.designs.get(design)
+        if a is None:
+            return False, [f"Design {design} is not registered"]
+        statuses = statuses or self.all_statuses()
+        s = statuses[a.asset_id]
+        problems = [] if a.enabled else [f"Design {design} is registered but not enabled in the registry"]
+        if not s.ok:
+            problems.append(f"Design {design}: {s.reason}")
+        return not problems, problems
+
+    def _gated(self, key, status, every):
+        """A verified status is usable only when its phase is active or its design is enabled."""
+        if not status.ok:
+            return status
+        a = status.asset
+        if a.kind == "PHASE_VIEW":
+            ok, problems = self.phase_state(a.phase, every)
+        else:
+            ok, problems = self.design_state(a.design, every)
+        if ok:
+            return status
+        return AssetStatus(key, status.name, status.path, False, "NOT ACTIVE: " + "; ".join(problems), asset=a,
+                           sha256=status.sha256)
+
+    def statuses(self, *, deep=False):
+        """{plan key: status} of one episode: its phase's three views and every design poster."""
+        every = self.all_statuses(deep=deep)
+        out = {}
+        for key in self.keys():
+            a = self.asset(key)
+            if a is None:
+                why = ("NO GHOST PHASE RESERVED for this story" if self.phase is None else
+                       f"NOT REGISTERED: phase {self.phase}")
+                out[key] = AssetStatus(key, REFERENCE_ASSETS.get(key, key), self.root / key, False, why)
+            else:
+                out[key] = self._gated(key, every[a.asset_id], every)
+        return out
 
     def check(self, key, *, deep=False):
-        registered = REFERENCE_ASSETS[key]
-        name, note = registered, ""
-        path = self.root / name
-        problem = self.directory_problem()
-        if problem:
-            return AssetStatus(key, name, path, False, "MISSING DIRECTORY")
-        try:
-            entries = os.listdir(self.root)
-        except OSError as exc:
-            return AssetStatus(key, name, path, False, f"UNREADABLE DIRECTORY ({short_err(exc)})")
-        found = self.variants(entries, registered)
-        others = [e for e in found if e != registered]
-        if registered in entries:
-            # The exact registered name always wins; a second variant is reported, never used.
-            if others:
-                note = "AMBIGUITY WARNING: also found " + " | ".join(others) + " (not used; exact registered name wins)"
-        elif len(others) == 1:
-            name, note = others[0], f"resolved variant {others[0]} (registered {registered} is not present)"
-            path = self.root / name
-        elif others:
-            return AssetStatus(key, name, path, False, "AMBIGUOUS: " + " | ".join(others) +
-                               f" all match {registered.rsplit('.', 1)[0]}; keep exactly one of them or restore {registered}")
-        else:
-            folded = [e for e in entries if e.casefold() == registered.casefold()]
-            stem = re.sub(r"[^a-z0-9]+", "", registered.casefold().rsplit(".", 1)[0])
-            similar = [e for e in entries if e not in folded and stem and
-                       re.sub(r"[^a-z0-9]+", "", e.casefold().rsplit(".", 1)[0]) == stem]
-            hint = (f" Found different capitalization: {folded[0]!r}." if folded else
-                    f" Similar names: {' | '.join(map(repr, similar))}." if similar else "")
-            return AssetStatus(key, name, path, False, "MISSING FILE." + hint)
-        if path.is_symlink() or path.is_junction() or not path.is_file():
-            return AssetStatus(key, name, path, False, "NOT A REGULAR FILE")
-        try:
-            stamp = fingerprint(path)
-            data = path.read_bytes()
-        except OSError as exc:
-            return AssetStatus(key, name, path, False, f"UNREADABLE ({short_err(exc)})")
-        head = image_header(data)
-        if isinstance(head, str):
-            return AssetStatus(key, name, path, False, f"INVALID IMAGE: {head}")
-        fmt, width, height = head
-        expected = "PNG" if name.lower().endswith(".png") else "JPEG"     # .jpg and .jpeg hold JPEG data
-        if fmt != expected:
-            return AssetStatus(key, name, path, False, f"INVALID IMAGE: {fmt} data in a .{name.rsplit('.', 1)[1]} file")
-        if min(width, height) < REFERENCE_MIN_SIDE:
-            return AssetStatus(key, name, path, False, f"INVALID IMAGE: {width}x{height} is too small")
-        if deep:
-            from PIL import Image
-            try:
-                with Image.open(io.BytesIO(data)) as im:
-                    if im.format != fmt:
-                        raise ValueError(f"decoder reports {im.format}")
-                    im.verify()
-                with Image.open(io.BytesIO(data)) as im:
-                    im.load()
-                    if im.size != (width, height):
-                        raise ValueError(f"decoded size {im.size} differs from header")
-            except (ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
-                return AssetStatus(key, name, path, False, f"INVALID IMAGE: {short_err(exc)}")
-            if fingerprint(path) != stamp:
-                return AssetStatus(key, name, path, False, "CHANGED WHILE BEING VERIFIED")
-        return AssetStatus(key, name, path, True, "", fmt, width, height, len(data), stamp, note)
+        """The status of one plan key of the bound phase (V11.22 interface)."""
+        a = self.asset(key)
+        if a is None:
+            return AssetStatus(key, REFERENCE_ASSETS.get(key, key), self.root / key, False,
+                               f"NOT REGISTERED: {key} (phase {self.phase})")
+        return self.verified_ids.get(a.asset_id) or self.check_asset(a, deep=deep)
 
     def verify(self, keys):
-        """Deep-check the assets a run needs. Returns problems; caches verified assets and dHashes."""
+        """Deep-check the assets a run needs (Pillow decode included) and that their phase is active (all three views
+        verified and distinct) or their design enabled. Returns problems; caches verified assets and their dHashes by
+        asset id."""
         problems = []
+        every = None
         for key in keys:
-            status = self.check(key, deep=True)
-            if not status.ok:
-                problems.append(f"{status.name}: {status.reason}")
+            asset = self.asset(key)
+            if asset is None:
+                problems.append(f"{key}: no registered asset for phase {self.phase}")
                 continue
-            dh = dhash_bits(status.path)
-            if dh is None:
-                problems.append(f"{status.name}: cannot be hashed")
-                continue
-            self.verified[key], self.dhashes[key] = status, dh
-        hashes = {}
-        for key, status in self.verified.items():
-            digest = hashlib.sha256(status.path.read_bytes()).hexdigest()
-            if digest in hashes:
-                problems.append(f"{status.name} is byte-identical to {self.verified[hashes[digest]].name}")
-            hashes[digest] = key
+            if asset.asset_id not in self.verified_ids:
+                status = self.check_asset(asset, deep=True)
+                if not status.ok:
+                    problems.append(f"{asset.asset_id} {status.name}: {status.reason}")
+                    continue
+                dh = dhash_bits(status.path)
+                if dh is None:
+                    problems.append(f"{status.name}: cannot be hashed")
+                    continue
+                self.verified_ids[asset.asset_id], self.dhash_ids[asset.asset_id] = status, dh
+            every = every or self.all_statuses()
+            gated = self._gated(key, self.verified_ids[asset.asset_id], every)
+            if not gated.ok:
+                problems.append(f"{asset.asset_id} {gated.name}: {gated.reason}")
+                self.verified_ids.pop(asset.asset_id, None)
+        for aid, why in self.duplicate_problems(self.verified_ids.values()).items():
+            problems.append(why)
+            self.verified_ids.pop(aid, None)
         return problems
 
-    def statuses(self):
-        """Status of all six permanent files (verified ones from the cache, the others checked read-only now)."""
-        return {key: self.verified.get(key) or self.check(key) for key in REFERENCE_ASSETS}
+    def usable_statuses(self):
+        """{asset_id: status} with each verified status gated by its phase being active or its design enabled."""
+        every = self.all_statuses()
+        return {aid: self._gated(s.key, s, every) for aid, s in every.items()}
+
+    def dhash_for(self, key):
+        a = self.asset(key)
+        return self.dhash_ids.get(a.asset_id) if a is not None else None
+
+    def verified_status(self, key):
+        a = self.asset(key)
+        return self.verified_ids.get(a.asset_id) if a is not None else None
+
+
+def install_registry(registry):
+    """Make one registry the agent's catalogue: plan keys, filenames, poster phrases, masks and directive tokens."""
+    global REGISTRY, REFERENCE_ASSETS, POSTER_ASSETS, DESIGN_POSTERS, POSTER_DESIGN, POSTER_PHRASES, POSTER_ANCHOR_RE
+    global FILENAME_MASK_RE, TOKEN_INDEX, FOLDER1_SHORT
+    REGISTRY = registry
+    p01 = registry.phases.get("P01") or next(iter(registry.phases.values()))
+    REFERENCE_ASSETS = {VIEW_KEY[v]: p01["views"][v].file for v in GHOST_VIEWS}
+    REFERENCE_ASSETS.update({a.key: a.file for a in registry.designs.values()})
+    POSTER_ASSETS = tuple(a.key for a in registry.designs.values())
+    DESIGN_POSTERS = {d: a.key for d, a in registry.designs.items()}
+    POSTER_DESIGN = {v: k for k, v in DESIGN_POSTERS.items()}
+    for d, a in registry.designs.items():
+        ASSET_ROLE[a.key] = f"THUMBNAIL COMPOSITION (DESIGN {d})"
+        ASSET_USE[a.key] = ("thumbnail composition, framing, scale contrast and lighting only" +
+                            (f" ({a.composition})" if a.composition else ""))
+    words = r"(?:poster|rating|rated|reference|composition|thumbnail|design)"
+    phrases, anchors = [], {}
+    for d, a in registry.designs.items():
+        if a.rating:
+            r = r"(?<![0-9.])" + re.escape(a.rating) + r"(?![0-9])"
+            anchors[a.key] = re.compile(r)
+            phrases.append((a.key, re.compile(rf"{r}(?:[^.\n]{{0,40}}\b{words}\b)|\b{words}\b[^.\n]{{0,40}}{r}", re.I)))
+    if "poster_download_1" in POSTER_DESIGN:
+        anchors["poster_download_1"] = re.compile(r"\bdownload\s*\(1\)|\bthird\b", re.I)
+        phrases.append(("poster_download_1", re.compile(
+            r"\bdownload\s*\(1\)|\bthird\s+(?:approved\s+)?(?:poster|thumbnail reference|composition reference|"
+            r"reference poster)\b", re.I)))
+    POSTER_PHRASES, POSTER_ANCHOR_RE = tuple(phrases), anchors
+    stems = sorted({_stem_ext(a.file)[0] for a in registry.assets.values()} |
+                   {s for a in registry.assets.values() for s in a.aliases}, key=len, reverse=True)
+    FILENAME_MASK_RE = re.compile(
+        "|".join(re.escape(s) + r"(?:\((?:[0-9]{1,4}|[0-9]{8}-[0-9]{6})\))?(?:\.(?:webp|png|jpe?g))?" for s in stems) +
+        r"|\b(?:GHOST|POSTER)_[A-Z0-9_.()]+\b|\bWO_GALI_PHASE_[0-9]{2,}_GHOST_[0-9]{2}_[A-Z_]+\b", re.I)
+    tokens = {alias: key for key, aliases in TOKEN_ALIASES.items() for alias in aliases + (key.upper(),)}
+    for d, a in registry.designs.items():
+        for alias in (f"DESIGN_{d}", f"POSTER_{d}", f"THUMBNAIL_DESIGN_{d}", a.key.upper()):
+            tokens.setdefault(_norm_token(alias), a.key)
+        if a.rating:
+            for alias in (f"RATING_{a.rating}", f"GPT_RATING_{a.rating}", f"POSTER_{a.rating}", f"{a.rating}_POSTER"):
+                tokens.setdefault(_norm_token(alias), a.key)
+    TOKEN_INDEX = tokens
+    FOLDER1_SHORT = {**{VIEW_KEY[v]: v for v in GHOST_VIEWS},
+                     **{a.key: f"DESIGN {d}" for d, a in registry.designs.items()}}
+    global DESIGN_MENTION_RE, FILE_NAME_RE, FILE_NAME_INDEX
+    # Every registered file name a blueprint may write (canonical or alias stem, an optional export suffix and any
+    # supported extension), with the plan key and the phase it belongs to (None for a design poster).
+    index = {}
+    for pid, p in registry.phases.items():
+        for a in p["views"].values():
+            for stem in [a.stem] + a.aliases:
+                index.setdefault(_nfc(stem).casefold(), (a.key, pid, a.asset_id))
+    for a in registry.designs.values():
+        for stem in [a.stem] + a.aliases:
+            index.setdefault(_nfc(stem).casefold(), (a.key, None, a.asset_id))
+    FILE_NAME_INDEX = index
+    FILE_NAME_RE = re.compile(
+        "(?<![\\w])(" + "|".join(re.escape(stem) for stem in sorted(index, key=len, reverse=True)) +
+        r")(?:\((?:[0-9]{1,4}|[0-9]{8}-[0-9]{6})\))?(?:\.(?:webp|png|jpe?g))?(?![\w])", re.I)
+    multi = sorted((d for d in registry.designs if len(d) > 1), key=len, reverse=True)
+    DESIGN_MENTION_RE = re.compile(r"\b(design)\s+(" + "".join(re.escape(d) + "|" for d in multi) + r"[a-z])\b", re.I)
+    return registry
+
+
+DEFAULT_ATTACHMENT_CAPACITY = 5
+
+
+def library_names(library=None):
+    """Every file name a registered permanent image may carry: each canonical and alias stem with each supported
+    extension, plus the files actually found for them (export-suffix names included). The page script reports such a
+    name in the composer that is not in the current plan as a stale or foreign attachment."""
+    reg = library.registry if library is not None else REGISTRY
+    names = {f"{stem}.{ext}" for a in reg.assets.values() for stem in [a.stem] + a.aliases for ext in reg.extensions}
+    if library is not None:
+        for a in reg.assets.values():
+            names.update(entry for entry, _ in library.candidates(a))
+    return sorted(names)
+
+
+# ── V11.23: durable agent state (SQLite): story identity, reservations, usage history, approvals, manifests,
+# attachment capability evidence and job locks ────────────────────────────────────────────────────────────────────
+STATE_DB_FILE = "_wg_agent2_state.sqlite3"
+STATE_DB_SCHEMA = 1
+JOB_LOCK_STALE_SEC = 600
+CAPABILITY_REVISION = 1          # bump when the upload or preview-verification code changes incompatibly
+ID_PATTERN = r"[A-Za-z][A-Za-z0-9_.-]*"
+ID_RE = re.compile(ID_PATTERN)
+STORY_META_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?\*\*[ \t]*(?P<k>Story[ \t]+UID|Artwork[ \t]+UID|Story[ \t]+Revision|Language|"
+    r"Reservation[ \t]+ID|Ghost[ \t]+Phase|Thumbnail[ \t]+Design)[ \t]*:?[ \t]*\*\*[ \t]*:?[ \t]*(?P<v>[^\n]*?)[ \t]*$",
+    re.I | re.M)
+
+
+class StateDB:
+    """The agent's transactional store beside the agent. Every write runs in one BEGIN IMMEDIATE transaction, so two
+    workers never interleave a reservation, a usage-history entry or a lock. The dry run opens it read-only and never
+    creates it."""
+
+    def __init__(self, base, *, readonly=False):
+        import sqlite3
+        self.path = Path(base) / STATE_DB_FILE
+        self.readonly = readonly
+        self.sqlite3 = sqlite3
+        if readonly:
+            if not self.path.exists():
+                self.conn = None
+                return
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            self.conn = sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)
+        else:
+            if self.path.is_symlink() or self.path.is_junction():
+                raise ValueError(f"Refusing redirected state database {self.path}")
+            self.conn = sqlite3.connect(str(self.path), timeout=30, isolation_level=None)
+            self.conn.execute("PRAGMA journal_mode=DELETE")
+            self.conn.execute("PRAGMA synchronous=FULL")
+            self.migrate()
+        self.conn.row_factory = sqlite3.Row
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    @contextmanager
+    def tx(self):
+        if self.conn is None or self.readonly:
+            raise ValueError("the agent state database is read-only here (dry run): nothing is reserved or recorded")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.conn
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+
+    def migrate(self):
+        ddl = """
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS reservations(
+            reservation_id TEXT PRIMARY KEY, artwork_uid TEXT NOT NULL, story_uid TEXT NOT NULL,
+            episode TEXT NOT NULL, story_revision INTEGER NOT NULL, language TEXT NOT NULL,
+            registry_revision INTEGER NOT NULL, phase TEXT, identity TEXT, design TEXT NOT NULL,
+            phase_mode TEXT NOT NULL, design_mode TEXT NOT NULL, excluded TEXT NOT NULL, snapshot TEXT NOT NULL,
+            selection_sha256 TEXT NOT NULL, reasons TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('ACTIVE','SUPERSEDED')), created_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS reservations_one_active ON reservations(artwork_uid) WHERE status='ACTIVE';
+        CREATE TABLE IF NOT EXISTS reservation_stories(
+            story_uid TEXT PRIMARY KEY, artwork_uid TEXT NOT NULL, language TEXT NOT NULL, added_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS usage_history(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('PHASE','DESIGN')),
+            asset TEXT NOT NULL, reservation_id TEXT NOT NULL, at TEXT NOT NULL, UNIQUE(kind, reservation_id));
+        CREATE TABLE IF NOT EXISTS story_aliases(
+            alias TEXT PRIMARY KEY, story_uid TEXT NOT NULL, added_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS asset_approvals(
+            asset_id TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), width INTEGER NOT NULL,
+            height INTEGER NOT NULL, format TEXT NOT NULL, approval TEXT NOT NULL, approved_at TEXT NOT NULL,
+            PRIMARY KEY(asset_id, sha256));
+        CREATE TABLE IF NOT EXISTS manifests(
+            story_uid TEXT NOT NULL, revision INTEGER NOT NULL, manifest_sha256 TEXT NOT NULL,
+            md_sha256 TEXT NOT NULL, metadata_sha256 TEXT NOT NULL, approved_at TEXT NOT NULL,
+            PRIMARY KEY(story_uid, revision));
+        CREATE TABLE IF NOT EXISTS manifest_workflow(story_uid TEXT PRIMARY KEY, entered_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS capabilities(
+            context_sha256 TEXT PRIMARY KEY, context TEXT NOT NULL, tested_count INTEGER NOT NULL,
+            verification_revision INTEGER NOT NULL, verified_at TEXT NOT NULL, evidence TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS job_locks(
+            job TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL, host TEXT NOT NULL,
+            acquired_at TEXT NOT NULL, heartbeat REAL NOT NULL);
+        """
+        with self.tx() as c:
+            for statement in ddl.split(";"):
+                if statement.strip():
+                    c.execute(statement)
+            row = c.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            if row is None:
+                c.execute("INSERT INTO meta(key, value) VALUES('schema', ?)", (str(STATE_DB_SCHEMA),))
+            elif int(row[0]) > STATE_DB_SCHEMA:
+                raise ValueError(f"{self.path.name} was written by a newer agent (schema {row[0]}); refusing to use it")
+
+    def rows(self, sql, args=()):
+        if self.conn is None:
+            return []
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    # approvals of exact permanent-reference content
+    def approvals(self):
+        out = collections.defaultdict(list)
+        for r in self.rows("SELECT * FROM asset_approvals ORDER BY approved_at"):
+            out[r["asset_id"]].append({"sha256": r["sha256"], "width": r["width"], "height": r["height"],
+                                       "format": r["format"], "approval": r["approval"]})
+        return dict(out)
+
+    def approve_asset(self, asset_id, sha, width, height, fmt, approval):
+        other = self.rows("SELECT asset_id FROM asset_approvals WHERE sha256=? AND asset_id<>?", (sha, asset_id))
+        if other:
+            raise ValueError(f"this exact content is already approved for {other[0]['asset_id']}; one approved image "
+                             "belongs to exactly one registry asset")
+        with self.tx() as c:
+            c.execute("INSERT OR IGNORE INTO asset_approvals VALUES(?,?,?,?,?,?,?)",
+                      (asset_id, sha, width, height, fmt, approval, _now()))
+
+    # usage history and reservations
+    def history(self):
+        return self.rows("SELECT kind, asset, reservation_id, seq FROM usage_history ORDER BY seq")
+
+    def active_reservation(self, artwork_uid):
+        rows = self.rows("SELECT * FROM reservations WHERE artwork_uid=? AND status='ACTIVE'", (artwork_uid,))
+        return rows[0] if rows else None
+
+    def story_reservation(self, story_uid):
+        rows = self.rows("SELECT r.* FROM reservations r JOIN reservation_stories s ON s.artwork_uid=r.artwork_uid "
+                         "WHERE s.story_uid=? AND r.status='ACTIVE'", (story_uid,))
+        return rows[0] if rows else None
+
+    def resolve_alias(self, alias):
+        rows = self.rows("SELECT story_uid FROM story_aliases WHERE alias=?", (alias,))
+        return rows[0]["story_uid"] if rows else None
+
+    def acquire_job(self, job, owner):
+        """A per-episode live job lock. A live lock of another process refuses the job; a stale one (no heartbeat for
+        JOB_LOCK_STALE_SEC) is taken over, which never authorizes a resend: the episode transactions still decide."""
+        import socket as _socket
+        now = time.time()
+        with self.tx() as c:
+            row = c.execute("SELECT * FROM job_locks WHERE job=?", (job,)).fetchone()
+            if row is not None and row["owner"] != owner and now - row["heartbeat"] < JOB_LOCK_STALE_SEC:
+                raise ValueError(f"{job} is being produced by another Agent 2 process (pid {row['pid']} on "
+                                 f"{row['host']}, since {row['acquired_at']}); nothing sent")
+            stale = row is not None and row["owner"] != owner
+            c.execute("INSERT OR REPLACE INTO job_locks VALUES(?,?,?,?,?,?)",
+                      (job, owner, os.getpid(), _socket.gethostname(), _now(), now))
+        return stale
+
+    def heartbeat(self, job, owner):
+        """Refresh this process's lock; False when another process has taken it over (stop before the next Send)."""
+        with self.tx() as c:
+            updated = c.execute("UPDATE job_locks SET heartbeat=? WHERE job=? AND owner=?",
+                                (time.time(), job, owner)).rowcount
+        return updated > 0
+
+    def release_job(self, job, owner):
+        with self.tx() as c:
+            c.execute("DELETE FROM job_locks WHERE job=? AND owner=?", (job, owner))
+
+    # attachment capacity evidence (Requirement 20)
+    def capability(self, context, count):
+        """The evidence record that proves `count` ordered, hash-verified attachments in exactly this context at the
+        current verification revision, or None."""
+        rows = self.rows("SELECT * FROM capabilities WHERE context_sha256=? AND tested_count>=? AND "
+                         "verification_revision=?", (canonical_sha256(context), count, CAPABILITY_REVISION))
+        return rows[0] if rows else None
+
+    def capabilities(self):
+        return self.rows("SELECT * FROM capabilities ORDER BY verified_at")
+
+    def record_capability(self, context, count, evidence):
+        """Record (or raise) the verified attachment count of one context. Only called after a request's previews
+        were verified by their bytes, in order."""
+        sha = canonical_sha256(context)
+        with self.tx() as c:
+            row = c.execute("SELECT tested_count, verification_revision FROM capabilities WHERE context_sha256=?",
+                            (sha,)).fetchone()
+            if row is not None and row[1] == CAPABILITY_REVISION and row[0] >= count:
+                return
+            c.execute("INSERT OR REPLACE INTO capabilities VALUES(?,?,?,?,?,?)",
+                      (sha, canonical_json(context).decode("utf-8"), count, CAPABILITY_REVISION, _now(), evidence))
+
+    # routing manifests (Requirements 14 and 29)
+    def manifest_approval(self, story_uid, revision):
+        rows = self.rows("SELECT * FROM manifests WHERE story_uid=? AND revision=?", (story_uid, revision))
+        return rows[0] if rows else None
+
+    def approve_manifest(self, story_uid, revision, manifest_sha, md_sha, metadata_sha):
+        with self.tx() as c:
+            c.execute("INSERT OR REPLACE INTO manifests VALUES(?,?,?,?,?,?)",
+                      (story_uid, revision, manifest_sha, md_sha, metadata_sha, _now()))
+            c.execute("INSERT OR IGNORE INTO manifest_workflow VALUES(?,?)", (story_uid, _now()))
+
+    def in_manifest_workflow(self, story_uid):
+        return bool(self.rows("SELECT 1 FROM manifest_workflow WHERE story_uid=?", (story_uid,)))
+
+
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def story_metadata(text):
+    """Owner and writer metadata lines of a story file ("**Story UID:** ...", "**Ghost Phase:** P03", ...)."""
+    out = {}
+    for m in STORY_META_RE.finditer(text):
+        key = re.sub(r"\s+", "_", m["k"].strip().lower())
+        out.setdefault(key, m["v"].strip().strip("`*").strip())
+    return out
+
+
+class StoryIdentity:
+    """Stable identity of one story: survives renumbering, renaming, slug changes, restarts and retries. story_uid and
+    artwork_uid come from the writer's metadata (Story UID / Artwork UID lines or the intent file); a legacy story
+    without them gets a deterministic identity from its Story Name, so renumbering and renaming keep it."""
+
+    def __init__(self, story_uid, artwork_uid, revision, language, source, episode, slug, md_sha256):
+        self.story_uid, self.artwork_uid, self.revision, self.language = story_uid, artwork_uid, revision, language
+        self.source, self.episode, self.slug, self.md_sha256 = source, episode, slug, md_sha256
+
+    def as_dict(self):
+        return {"story_uid": self.story_uid, "artwork_uid": self.artwork_uid, "story_revision": self.revision,
+                "language": self.language, "identity_source": self.source, "episode_number": str(self.episode or ""),
+                "slug": self.slug, "md_sha256": self.md_sha256}
+
+
+def story_identity(path, raw=None, intent=None):
+    """The identity of one story file. raw: its exact bytes (the md_sha256 binding includes BOM and line endings)."""
+    path = Path(path)
+    raw = path.read_bytes() if raw is None else raw
+    text = raw.decode("utf-8-sig", errors="replace")
+    meta = story_metadata(text)
+    episode = extract_episode_number(path.stem)
+    slug = build_ep_slug(path.stem) if re.fullmatch(r"STORY_([0-9]+)_(.+)", path.stem, re.I) else path.stem
+    uid = (intent or {}).get("story_uid") or meta.get("story_uid")
+    artwork = (intent or {}).get("artwork_uid") or meta.get("artwork_uid")
+    language = (intent or {}).get("language") or meta.get("language")
+    revision = (intent or {}).get("revision") or meta.get("story_revision") or 1
+    try:
+        revision = int(revision)
+    except (TypeError, ValueError):
+        raise ValueError(f"{path.name}: Story Revision {revision!r} is not a positive integer") from None
+    if revision < 1:
+        raise ValueError(f"{path.name}: Story Revision must be a positive integer")
+    source = "metadata" if uid else "legacy-story-name"
+    if not uid:
+        name = re.search(r"\*\*Story\s+Name:?\*\*\s*:?\s*(.+)", text, re.I)
+        basis = " ".join((name[1] if name else "").split()).casefold()
+        if not basis:
+            # No Story Name: the IMG-01 prompt identifies the story (stable across renumbering and renaming).
+            first = re.search(r"\*\*IMG-0*1\b[^`]*`([^`]+)`", text)
+            basis = " ".join((first[1] if first else path.stem).split()).casefold()
+            source = "legacy-img01"
+        uid = "S" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:20].upper()
+    if not language:
+        head = text[:400].upper()
+        language = "hi" if "HINDI" in head else "en" if "ENGLISH" in head else "und"
+    for what, value in (("Story UID", uid), ("Artwork UID", artwork or uid), ("Language", language)):
+        if not ID_RE.fullmatch(str(value)):
+            raise ValueError(f"{path.name}: {what} {value!r} is not a valid identifier ({ID_PATTERN})")
+    return StoryIdentity(uid, artwork or uid, revision, language, source, episode, slug, hashlib.sha256(raw).hexdigest())
+
+
+# ── V11.23: ghost-phase and thumbnail-design selection (OWNER or AUTO, persistent least recently used) ───────────
+class SelectionError(ValueError):
+    """An explicit selection is unavailable, invalid, incompatible or prohibited; nothing is substituted."""
+
+
+def eligible_phases(library, statuses):
+    return [pid for pid in library.registry.phases if library.phase_state(pid, statuses)[0]]
+
+
+def eligible_designs(library, statuses, excluded=()):
+    return [d for d in library.registry.designs if d not in excluded and library.design_state(d, statuses)[0]]
+
+
+def _lru_pick(candidates, history, kind, avoid_repeat):
+    """Least recently used candidate (never used first), avoiding an immediate repeat of the latest pick when another
+    candidate exists; ties by stable registered identifier. -> (choice, reason)."""
+    last_use = {}
+    latest = None
+    for row in history:
+        if row["kind"] == kind:
+            last_use[row["asset"]] = row["seq"]
+            latest = row["asset"]
+    pool = list(candidates)
+    reason = "least recently used"
+    if avoid_repeat and latest in pool and len(pool) > 1:
+        pool.remove(latest)
+    elif avoid_repeat and latest in pool:
+        reason = f"repetition of {latest} unavoidable: it is the only eligible {kind.lower()}"
+    pool.sort(key=lambda c: (last_use.get(c, -1), _natural_key(c)))
+    choice = pool[0]
+    if last_use.get(choice) is None:
+        reason = "never used before" + ("" if reason == "least recently used" else f"; {reason}")
+    return choice, reason
+
+
+def _inactive(kind, items, problems):
+    enabled = [i for i in items if not any("not enabled" in p for p in problems(i))]
+    detail = " | ".join(p for i in enabled for p in problems(i))
+    off = [i for i in items if i not in enabled]
+    return (f"no {kind} is active" + (f": {detail}" if detail else "") +
+            (f" ({', '.join(off)} registered but not enabled)" if off else ""), enabled)
+
+
+def select_assets(library, statuses, history, *, phase_request=None, design_request=None, excluded=(),
+                  ghost_needed=True, thumbnail_needed=True, existing_phase=None, existing_design=None,
+                  diagnose=False):
+    """The ghost phase and thumbnail design of one story. OWNER requests win and are never substituted; an existing
+    approved output adopts the selection it was made with; otherwise least recently used over the approved, enabled
+    and verified candidates (phase first, then a design compatible with it). -> selection dict.
+    diagnose (dry run only, never reserved): when no candidate is active, the least recently used *enabled* one is
+    simulated so that the report names the exact missing or invalid files of the images that need it."""
+    reg = library.registry
+    excluded = sorted(set(excluded))
+    phases = eligible_phases(library, statuses)
+    out = {"phase": None, "identity": None, "phase_mode": "NONE", "design": None, "design_mode": "AUTO",
+           "excluded_designs": excluded, "reasons": {}}
+    if phase_request:
+        if phase_request not in reg.phases:
+            raise SelectionError(f"Ghost Phase {phase_request} is not registered")
+        ok, problems = library.phase_state(phase_request, statuses)
+        if not ok and not (diagnose and reg.phases[phase_request]["enabled"]):
+            raise SelectionError(f"Ghost Phase {phase_request} cannot be used: " + "; ".join(problems))
+        out.update(phase=phase_request, phase_mode="OWNER",
+                   reasons={"phase": "owner selection" + ("" if ok else " (DIAGNOSIS ONLY: " + "; ".join(problems) +
+                                                         ")")})
+    elif existing_phase:
+        ok, problems = library.phase_state(existing_phase, statuses)
+        if not ok and not (diagnose and existing_phase in reg.phases and reg.phases[existing_phase]["enabled"]):
+            raise SelectionError(f"existing outputs were made with Ghost Phase {existing_phase}, which cannot be used "
+                                 "now: " + "; ".join(problems))
+        out.update(phase=existing_phase, phase_mode="AUTO",
+                   reasons={"phase": "adopted from existing approved outputs" +
+                            ("" if ok else " (DIAGNOSIS ONLY: " + "; ".join(problems) + ")")})
+    elif ghost_needed and reg.selection["ghost_mode"] == "OWNER":
+        raise SelectionError("the registry's selection ghost_mode is OWNER: this story needs an explicit Ghost Phase "
+                             "(a **Ghost Phase:** line or --reserve --phase); none is chosen automatically")
+    elif ghost_needed:
+        if not phases:
+            why, enabled = _inactive("ghost phase", list(reg.phases), lambda i: library.phase_state(i, statuses)[1])
+            if not (diagnose and enabled):
+                raise SelectionError(why)
+            choice, _ = _lru_pick(enabled, history, "PHASE", reg.selection["avoid_consecutive_repetition"])
+            out.update(phase=choice, phase_mode="AUTO", reasons={"phase": f"DIAGNOSIS ONLY, never reserved: {why}"})
+        else:
+            choice, why = _lru_pick(phases, history, "PHASE", reg.selection["avoid_consecutive_repetition"])
+            out.update(phase=choice, phase_mode="AUTO", reasons={"phase": why})
+    if out["phase"]:
+        out["identity"] = reg.phases[out["phase"]]["identity"]
+        excluded = sorted(set(excluded) | set(reg.phases[out["phase"]]["excluded_designs"]))
+        out["excluded_designs"] = excluded
+    if design_request:
+        if design_request not in reg.designs:
+            raise SelectionError(f"Thumbnail Design {design_request} is not registered")
+        if design_request in excluded:
+            raise SelectionError(f"Thumbnail Design {design_request} is requested but prohibited "
+                                 f"(excluded: {', '.join(excluded)})")
+        ok, problems = library.design_state(design_request, statuses)
+        if not ok and not (diagnose and reg.designs[design_request].enabled):
+            raise SelectionError(f"Thumbnail Design {design_request} cannot be used: " + "; ".join(problems))
+        out.update(design=design_request, design_mode="OWNER")
+        out["reasons"]["design"] = "owner selection" + ("" if ok else " (DIAGNOSIS ONLY: " + "; ".join(problems) + ")")
+    elif existing_design:
+        if existing_design in excluded:
+            raise SelectionError(f"the existing thumbnail was made with Design {existing_design}, which the story now "
+                                 "prohibits; revise the reservation explicitly")
+        out.update(design=existing_design, design_mode="AUTO")
+        out["reasons"]["design"] = "adopted from the existing approved thumbnail"
+    elif thumbnail_needed and reg.selection["thumbnail_mode"] == "OWNER":
+        raise SelectionError("the registry's selection thumbnail_mode is OWNER: this story needs an explicit Thumbnail "
+                             "Design (a **Thumbnail Design:** line, the thumbnail prompt, or --reserve --design); none "
+                             "is chosen automatically")
+    elif thumbnail_needed:
+        designs = eligible_designs(library, statuses, excluded)
+        if not designs:
+            why, enabled = _inactive("thumbnail design", [d for d in reg.designs if d not in excluded],
+                                     lambda d: library.design_state(d, statuses)[1])
+            if not (diagnose and enabled):
+                raise SelectionError(why + (f"; prohibited: {', '.join(excluded)}" if excluded else ""))
+            choice, _ = _lru_pick(enabled, history, "DESIGN", reg.selection["avoid_consecutive_repetition"])
+            out.update(design=choice, design_mode="AUTO")
+            out["reasons"]["design"] = f"DIAGNOSIS ONLY, never reserved: {why}"
+        else:
+            choice, why = _lru_pick(designs, history, "DESIGN", reg.selection["avoid_consecutive_repetition"])
+            out.update(design=choice, design_mode="AUTO")
+            out["reasons"]["design"] = why
+    return out
+
+
+def selection_snapshot(identity, selection, library, statuses):
+    """The immutable approved reservation snapshot (its canonical SHA-256 is selection_sha256)."""
+    reg = library.registry
+    hashes, roles = {}, {}
+    if selection["phase"]:
+        for view in GHOST_VIEWS:
+            asset = reg.phases[selection["phase"]]["views"][view]
+            hashes[asset.asset_id] = statuses[asset.asset_id].sha256 or None
+            roles[asset.asset_id] = {"G01": "quiet facial identity: long narrow gaunt face, cold blue-grey skin, deep "
+                                            "dark eye sockets, pale amber eyes, forehead veins, the dark mark on her "
+                                            "anatomical left cheek, facial proportions and quiet threatening "
+                                            "expression",
+                                     "G02": "the same identity's furious attack expression: open attack mouth, sharp "
+                                            "exposed teeth, aggressive facial tension (never the quiet face of "
+                                            "ordinary scenes)",
+                                     "G03": "full-body proportions: tall narrow silhouette, long thin limbs, hair "
+                                            "length and body structure (never its black garment, neutral feet, pose "
+                                            "or background when the story requires otherwise)"}[view]
+    design = reg.designs.get(selection["design"]) if selection["design"] else None
+    if design is not None:
+        hashes[design.asset_id] = statuses[design.asset_id].sha256 or None
+    return {"story_uid": identity.story_uid, "artwork_uid": identity.artwork_uid,
+            "episode_number": str(identity.episode or ""), "story_revision": identity.revision,
+            "language": identity.language, "registry_revision": reg.revision, "selected_phase": selection["phase"],
+            "selected_identity": selection["identity"], "selected_thumbnail_design": selection["design"],
+            "phase_mode": selection["phase_mode"], "design_mode": selection["design_mode"],
+            "approved_reference_roles": roles,
+            "approved_composition_brief": (design.composition if design is not None else ""),
+            "compatibility_constraints": {"one_phase_per_episode": True, "poster_only_in_final_thumbnail": True,
+                                          "excluded_designs": selection["excluded_designs"]},
+            "excluded_designs": selection["excluded_designs"], "approved_reference_hashes": hashes,
+            "selection_reasons": selection["reasons"]}
+
+
+def reserve(db, library, identity, statuses, *, phase_request=None, design_request=None, excluded=(),
+            ghost_needed=True, thumbnail_needed=True, existing_phase=None, existing_design=None, revise=False):
+    """Reserve the ghost phase and thumbnail design of one artwork atomically, before its prompts are written. An
+    existing ACTIVE reservation of the same artwork is reused idempotently (retries never advance the usage history);
+    a conflicting owner request needs revise=True, which supersedes the old reservation explicitly. -> handoff."""
+    with db.tx() as c:
+        row = c.execute("SELECT * FROM reservations WHERE artwork_uid=? AND status='ACTIVE'",
+                        (identity.artwork_uid,)).fetchone()
+        if row is not None and not revise:
+            row = dict(row)
+            conflict = [f"Ghost Phase {phase_request} (reserved {row['phase']})" for _ in [0]
+                        if phase_request and phase_request != row["phase"]]
+            conflict += [f"Thumbnail Design {design_request} (reserved {row['design']})" for _ in [0]
+                         if design_request and design_request != row["design"]]
+            conflict += [f"Design {row['design']} is now prohibited" for _ in [0] if row["design"] in excluded]
+            if conflict:
+                raise SelectionError(f"{identity.artwork_uid}: an approved reservation {row['reservation_id']} exists; "
+                                     f"the request conflicts with it: {'; '.join(conflict)}. It is never changed "
+                                     "silently: rerun with --reserve --revise to supersede it explicitly")
+            c.execute("INSERT OR REPLACE INTO reservation_stories VALUES(?,?,?,?)",
+                      (identity.story_uid, identity.artwork_uid, identity.language, _now()))
+            return reservation_handoff(row, identity=identity)
+        history = [dict(r) for r in c.execute("SELECT kind, asset, reservation_id, seq FROM usage_history ORDER BY seq")]
+        selection = select_assets(library, statuses, history, phase_request=phase_request,
+                                  design_request=design_request, excluded=excluded, ghost_needed=ghost_needed,
+                                  thumbnail_needed=thumbnail_needed, existing_phase=existing_phase,
+                                  existing_design=existing_design)
+        snapshot = selection_snapshot(identity, selection, library, statuses)
+        rid = "R" + uuid.uuid4().hex[:16].upper()
+        snapshot["reservation_id"] = rid
+        if row is not None:
+            c.execute("UPDATE reservations SET status='SUPERSEDED' WHERE reservation_id=?", (row["reservation_id"],))
+        c.execute("INSERT INTO reservations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (rid, identity.artwork_uid, identity.story_uid, str(identity.episode or ""), identity.revision,
+                   identity.language, library.registry.revision, selection["phase"], selection["identity"],
+                   selection["design"] or "", selection["phase_mode"], selection["design_mode"],
+                   json.dumps(selection["excluded_designs"]), canonical_json(snapshot).decode("utf-8"),
+                   canonical_sha256(snapshot), json.dumps(selection["reasons"]), "ACTIVE", _now()))
+        c.execute("INSERT OR REPLACE INTO reservation_stories VALUES(?,?,?,?)",
+                  (identity.story_uid, identity.artwork_uid, identity.language, _now()))
+        if selection["phase"]:
+            c.execute("INSERT INTO usage_history(kind, asset, reservation_id, at) VALUES('PHASE',?,?,?)",
+                      (selection["phase"], rid, _now()))
+        if selection["design"]:
+            c.execute("INSERT INTO usage_history(kind, asset, reservation_id, at) VALUES('DESIGN',?,?,?)",
+                      (selection["design"], rid, _now()))
+        return reservation_handoff(dict(c.execute("SELECT * FROM reservations WHERE reservation_id=?",
+                                                  (rid,)).fetchone()), identity=identity)
+
+
+def reservation_handoff(row, simulated=False, identity=None):
+    """The machine-readable writer handoff of one reservation (or of a simulated dry-run selection). identity: the
+    requesting story; the Hindi and English versions of one artwork share the selection, each gets its own story
+    identity in its handoff."""
+    snap = json.loads(row["snapshot"]) if isinstance(row.get("snapshot"), str) else dict(row["snapshot"])
+    snap.update(reservation_id=row["reservation_id"], selection_sha256=row["selection_sha256"],
+                status="SIMULATED (dry run: not reserved)" if simulated else row.get("status", "ACTIVE"))
+    if identity is not None:
+        snap.update(story_uid=identity.story_uid, episode_number=str(identity.episode or ""),
+                    story_revision=identity.revision, language=identity.language, slug=identity.slug)
+    return snap
+
+
+def simulate_selection(library, identity, statuses, history, **kwargs):
+    """The selection a live run would reserve, computed without writing anything (dry run)."""
+    selection = select_assets(library, statuses, history, diagnose=True, **kwargs)
+    snap = selection_snapshot(identity, selection, library, statuses)
+    snap["reservation_id"] = "SIMULATED"
+    row = {"reservation_id": "SIMULATED", "snapshot": snap, "selection_sha256": canonical_sha256(snap)}
+    return reservation_handoff(row, simulated=True, identity=identity), selection
 
 
 # ── deterministic dual-folder reference planner ───────────────────────
@@ -1019,6 +2402,12 @@ GHOST_ALIAS_LINE_RE = re.compile(
 REFERENCE_LABEL_RE = re.compile(r"\bREFERENCE[ \t]+IMAGE[ \t]+([0-9]{1,2})[ \t]*[:\-–—]")
 DEFAULT_GHOST_RE = re.compile(
     r"\bWO[\s_-]*GALI(?:['’]s)?[\s_-]+(?:ghost|nun|spirit|entity|watcher|bhoot|chudail|demon|apparition)\b", re.I)
+# V11.23: the canonical ghost named by its approval: "the woman, the approved ghost", "One single ghost matching the
+# three approved WO GALI references: a tall gaunt adult woman".
+APPROVED_GHOST_RE = re.compile(
+    r"\bthe\s+approved\s+(?:WO[\s_-]*GALI\s+)?(?:ghost|spirit|entity|figure)\b|"
+    r"\b(?:(?:one|a)\s+(?:single\s+)?)?(?:ghost|spirit|figure|woman)\s+matching\s+the\s+(?:three\s+)?approved\s+"
+    r"WO[\s_-]*GALI\s+(?:ghost\s+)?references?\b", re.I)
 PERSON_CUE_RE = re.compile(
     r"\b(?:[0-9]{1,3}[- ]year[- ]old|years? old|aged [0-9]{1,3}|in (?:his|her|their) (?:early |mid |mid-|late )?"
     r"(?:teens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties)|"
@@ -1059,7 +2448,15 @@ DISTANCE_RE = re.compile(
     r"faint(?:ly)?|blurred|out of focus|soft[- ]focus|through the (?:window|windows|glass|gap|crack|pane))\b", re.I)
 PART_OF_RE = re.compile(
     r"\b(?:hand|hands|fingers|finger|fist|feet|foot|eye|eyes|cheek|lips|mouth|ear|ears|arm|arms|sleeve|shoulder|"
-    r"shoulders|back|knuckle|knuckles|shadow|reflection|silhouette|palm|wrist|nails?)\s+of\s*$", re.I)
+    r"shoulders|back|knuckle|knuckles|shadow|reflection|silhouette|palm|wrist|wrists|nails?)"
+    r"(?:\s+(?:edge|edges|tip|tips|outline))?\s+of\s*$", re.I)
+# "a second ghost", "another ghost", "a different pale spirit": by its own words a ghost other than the one named
+# before. The lead word must modify the ghost noun itself, with at most one adjective between them: "through the
+# other window the ghost" or "on another night the ghost" are about her.
+OTHER_GHOST_LEAD_RE = re.compile(
+    r"\b(?:second|another|other|different|separate|third|new|unknown)\s+(?:(?:[a-z'’-]+(?:ly|ed|en|ish|ous|ful|less|al|"
+    r"ic|ive|y)|pale|tall|female|male|young|old|small|little|dark|black|white|grey|gray|wet|veiled|bridal|child|"
+    r"woman|girl|boy|man|lady)\s+)?$", re.I)
 DISTANCE_LEAD_RE = re.compile(
     r"^\W*(?:far away|far off|in the (?:far |deep |soft-focus |blurred )?(?:distance|background)|(?:far |deep )?background\b|"
     r"through the (?:window|windows|glass|gap|crack|pane)|faintly|reflected|silhouetted|out of focus|in soft focus)", re.I)
@@ -1200,14 +2597,27 @@ def _norm_token(text):
     return re.sub(r"[\s_-]+", "_", text.strip().strip("*`'\"“”.").strip().upper())
 
 
+def file_token(text):
+    """(plan key, phase or None, asset id) when text is exactly one registered file name (any variant), else None."""
+    m = FILE_NAME_RE.fullmatch(_nfc(text.strip()))
+    return FILE_NAME_INDEX.get(m[1].casefold()) if m else None
+
+
+def token_phase(token):
+    """The ghost phase a token names explicitly (a phase-specific file name such as WO_GALI_PHASE_02_GHOST_01_...),
+    else None (generic tokens such as GHOST_SILENT follow the story's locked phase)."""
+    hit = file_token(token.strip().strip("*`'\"“”").strip())
+    return hit[1] if hit else None
+
+
 def resolve_token(token):
     """('image', n) | ('asset', key) | ('none', None) | ('error', reason) for one directive token."""
     raw = token.strip().strip("*`'\"“”").strip()
     if not raw:
         return "error", "empty reference token"
-    for key, name in REFERENCE_ASSETS.items():
-        if raw.casefold() == name.casefold():
-            return "asset", key
+    hit = file_token(raw)
+    if hit:
+        return "asset", hit[0]
     m = IMG_TOKEN_RE.fullmatch(raw)
     if m:
         return "image", int(m[1])
@@ -1221,13 +2631,12 @@ def resolve_token(token):
 
 def split_tokens(body):
     """Split a REF directive. Registered filenames may contain spaces and parentheses."""
-    found = []
-    text = body
-    for key, name in REFERENCE_ASSETS.items():
-        pattern = re.compile(re.escape(name), re.I)
-        if pattern.search(text):
-            found.append((text.lower().find(name.lower()), key))
-            text = pattern.sub(f" @{key}@ ", text)
+    names = []
+
+    def keep(m):
+        names.append(m[0])
+        return f" @{len(names) - 1}@ "
+    text = FILE_NAME_RE.sub(keep, body)
     tokens = []
     for part in re.split(r"[,;+|]|\s+and\s+", text):
         part = part.strip()
@@ -1238,8 +2647,8 @@ def split_tokens(body):
         m = re.fullmatch(r"(?P<id>.+?)\s*(?:\((?P<a>[^)]*)\)|\s*[=:–—]\s*(?P<b>.+)|\s+-\s+(?P<c>.+))\s*", part)
         if m and not re.fullmatch(r"@\w+@", part):
             part, role = m["id"].strip(), (m["a"] or m["b"] or m["c"] or "").strip()
-        asset = re.fullmatch(r"@(\w+)@", part.strip())
-        tokens.append((REFERENCE_ASSETS[asset[1]] if asset else part, role))
+        asset = re.fullmatch(r"@(\d+)@", part.strip())
+        tokens.append((names[int(asset[1])] if asset else part, role))
     return tokens
 
 
@@ -1327,14 +2736,28 @@ class EpisodeText:
         self.design_lines = [(m["d"].upper(), m["target"].strip()) for m in DESIGN_LINE_RE.finditer(outside)]
         aliases = [a.strip(" .\"'“”") for m in GHOST_ALIAS_LINE_RE.finditer(outside) for a in m["aliases"].split(",")]
         aliases += [str(a) for a in cfg.get("wo_gali_ghost_aliases", [])]
-        self.alias_res = [DEFAULT_GHOST_RE] + [_phrase_re(a) for a in aliases if a.strip()]
+        self.alias_res = [DEFAULT_GHOST_RE, APPROVED_GHOST_RE] + [_phrase_re(a) for a in aliases if a.strip()]
         self.ghosts: List[GhostEntity] = []
         self.approved_ghost: Optional[GhostEntity] = None
         self.wo_gali_disabled = False
+        # V11.23: the registry is the only authority for what a design id means (its approved poster, its usage
+        # history and the upload allowlist). A config or story DESIGN line that restates it is harmless; one that
+        # remaps a design to another poster, or names an unregistered design, blocks the thumbnail.
         self.design_map = dict(DESIGN_POSTERS)
-        self.design_map.update({str(k).strip().upper(): str(v) for k, v in cfg.get("thumbnail_design_map", {}).items()})
-        for letter, target in self.design_lines:
-            self.design_map[letter.upper()] = target
+        self.design_conflicts = []
+        remaps = [(str(k).strip().upper(), str(v), "config.json thumbnail_design_map")
+                  for k, v in cfg.get("thumbnail_design_map", {}).items()]
+        remaps += [(letter.upper(), target, "the story's DESIGN line") for letter, target in self.design_lines]
+        for letter, target, where in remaps:
+            kind, value = resolve_token(target)
+            if DESIGN_POSTERS.get(letter) is None:
+                self.design_conflicts.append(f"{where} maps Design {letter}, which is not a registered design "
+                                             f"(registry revision {REGISTRY.revision}); designs are added only in the "
+                                             "registry")
+            elif kind != "asset" or value != DESIGN_POSTERS[letter]:
+                self.design_conflicts.append(f"{where} remaps Design {letter} to {target}, but the registry defines "
+                                             f"Design {letter} as {REFERENCE_ASSETS[DESIGN_POSTERS[letter]]}; a story "
+                                             "never remaps a registered design")
         self.sentences = {n: _sentences(items[n]) for n in items}
         self.characters = self._learn_characters()
         self._index_shingles()
@@ -1609,7 +3032,8 @@ NEG_AFTER_USE_RE = re.compile(
     r"(?:(?:is|are|must|should|may|will|can|shall|could|would)\s+)?(?:not|never|no longer|cannot|can't|mustn't|"
     r"shouldn't|won't|isn't|aren't|may not)\s+(?:to\s+)?(?:be\s+)?(?:used|uploaded|attached|referenced|included|"
     r"reused|shown to|given to)\b|"
-    r"^[\s\"'”’`*)]{0,4}(?:is|are)\s+(?:excluded|forbidden|not allowed|off[- ]limits)\b", re.I)
+    r"^[\s\"'”’`*)]{0,4}(?:is|are)\s+(?:(?:strictly|completely|absolutely)\s+)?(?:excluded|forbidden|prohibited|"
+    r"banned|disallowed|not allowed|not permitted|off[- ]limits)\b", re.I)
 DIRECTIVE_RE = re.compile(
     r"^\s*(?:[-*+]\s+)?(?:\*\*)?\s*(?P<kw>UPLOAD[_ ]REFS?|EXACT[_ ]REFS?|REFS?|REFERENCES?|"
     r"REFERENCE\s+(?:PLAN|IMAGES|SET)|EXCLUDE(?:[_ ]REFS?)?|NO[_ ]REFS?|DO\s+NOT\s+USE|DON'?T\s+USE)"
@@ -1629,6 +3053,7 @@ GROUP_ORDER = {
 }
 ROLE_CODES = (("MAIN CHARACTER", "PROTAGONIST_IDENTITY"), ("SUPPORTING CHARACTER", "SUPPORTING_CHARACTER_IDENTITY"),
               ("CHARACTER", "CHARACTER_IDENTITY"), ("EPISODE GHOST WARDROBE", "EPISODE_GHOST_WARDROBE"),
+              ("EPISODE GHOST BODY", "EPISODE_GHOST_BODY"),
               ("EPISODE GHOST PARTIAL", "PARTIAL_GHOST_REFERENCE"), ("EPISODE GHOST", "EPISODE_GHOST_IDENTITY"),
               ("SILENT GHOST FACE", "CANONICAL_GHOST_IDENTITY"), ("FURIOUS GHOST FACE", "FURIOUS_ANATOMY_REFERENCE"),
               ("ATTACK EXPRESSION", "ATTACK_EXPRESSION_ONLY"), ("GHOST FULL BODY", "GHOST_BODY_PROPORTIONS"),
@@ -1655,9 +3080,9 @@ def _poster_mentions(text):
     """[(key, negated)] for every poster the text names: filename, rating phrase or 'Design X'. The negation is
     read at the name itself ('Use the 9.8 poster; do not use the 9.5 poster' requests only 9.8)."""
     found, spans = [], []
-    for key in POSTER_ASSETS:
-        stem = REFERENCE_ASSETS[key].rsplit(".", 1)[0]
-        for m in re.finditer(re.escape(stem) + r"(?:\.(?:png|jpe?g))?", text, re.I):
+    for m in FILE_NAME_RE.finditer(text):
+        key = FILE_NAME_INDEX[m[1].casefold()][0]
+        if key in POSTER_ASSETS:
             spans.append((m.start(), m.end()))
             found.append((m.start(), key, _neg_use(text, m.start(), m.end())))
     for key, rx in POSTER_PHRASES:
@@ -1721,9 +3146,8 @@ def _numbered_labels(prompt):
 def _label_target(text):
     found = []
     head = re.split(r"(?<=[.;])\s", text.strip(), maxsplit=1)[0]
-    for key, name in REFERENCE_ASSETS.items():
-        if name.casefold() in head.casefold() or name.rsplit(".", 1)[0].casefold() + "." in head.casefold():
-            found.append(("asset", key))
+    for m in FILE_NAME_RE.finditer(head):
+        found.append(("asset", FILE_NAME_INDEX[m[1].casefold()][0]))
     for m in REGISTRY_ALIAS_RE.finditer(head):
         found.append(("alias", f"{m['a'].upper()}{m['k']}"))
     for m in IMG_TOKEN_RE.finditer(head):
@@ -1778,6 +3202,11 @@ FACE_ADJ = (r"(?:pale|white|grey|gray|ashen|ash-grey|ash-gray|twisted|contorted|
 # A described face is a shown face: "her face pale and twisted", "her hollow eyes fixed on Riya", "revealing her
 # pale face". A face merely pointing somewhere ("her face and heels pointing up toward the lane") is not.
 FACE_DESC_RE = re.compile(
+    # V11.23: a face placed in plain view ("her face is upright, frontal and level with his eyes", "her face comes
+    # level with his", "her face is lit from below").
+    r"\b(?:her|his|its)\s+face\s+(?:is\s+|stays\s+|remains\s+|now\s+)?(?:upright|frontal|fully\s+visible|"
+    r"clearly\s+visible|level\s+with|lit\s+(?:from|by)|illuminated\s+by)\b|"
+    r"\b(?:her|his|its)\s+face\s+(?:comes|came|has\s+(?:just\s+)?come)\b[^.;]{0,30}?\blevel\s+with\b|"
     r"\b(?:her|his|its)\s+(?:" + FACE_ADJ + r"[\s,]+(?:and\s+)?){1,3}(?:face|eyes|eye sockets)\b|"
     r"\b(?:her|his|its)\s+(?:face|eyes)\s+(?:is\s+|are\s+|look\s+|looks\s+)?" + FACE_ADJ + r"\b|"
     r"\breveal(?:s|ing|ed)?\s+(?:her|his|its)\s+(?:[\w-]+\s+){0,2}?(?:face|eyes)\b|"
@@ -1914,7 +3343,7 @@ class AnchorRegistry:
                 st.face = st.face or n
             if level in BODY_SEEN and body_ref:
                 st.costume = st.costume or n
-            if level not in ANCHOR_WORTHY and level != "NONE" and any_ref:
+            if level not in ANCHOR_WORTHY and level != "NONE" and any_ref and not (e.approved and level == "SHADOW"):
                 st.partials.append(n)
             if plan is not None and level != "NONE" and not any_ref:
                 plan.notes.append(f"{e.label} is shown without G01, G02, G03 or an episode ghost anchor: recorded as "
@@ -1983,22 +3412,63 @@ class Route:
                                                                      if x[1].asset else 0))]
 
 
-def _g01_use(s):
-    use = ("the approved WO GALI ghost's canonical facial identity: face, eyes, skin, forehead veins and facial "
-           "anatomy")
+# V11.23 (Requirement 08): the owner's visual authority of each view.
+G01_IDENTITY = ("the approved WO GALI ghost's quiet facial identity only: long narrow gaunt face, cold blue-grey skin, "
+                "pale amber eyes, forehead veins, the dark mark on her anatomical left cheek and facial proportions")
+G02_ATTACK = "the required furious attack expression only: open attack mouth and sharp teeth"
+G02_ANATOMY = ("the anatomy of her attack mouth and teeth only; this scene is not an attack, so never copy its "
+               "expression")
+
+
+# V11.23 (Requirement 18, F-24): anatomical left and right are kept; a mirror swaps them in the image only.
+MIRROR_CLAUSE = ("; she is seen in a mirror here, so the image swaps left and right while the mark stays on her "
+                 "anatomical left cheek")
+SIDE_CLAUSES = {
+    "LEFT": "; her anatomical left side faces the viewer, so the mark on her left cheek is visible",
+    "RIGHT": "; her anatomical right side faces the viewer, so the mark on her left cheek is turned away",
+    "BOTH": "; she faces the viewer, so the mark on her anatomical left cheek appears on the viewer's right"}
+SIDE_CLAUSES_MIRRORED = {
+    "LEFT": "; her anatomical left side faces the mirror, so the mark on her left cheek is visible in it",
+    "RIGHT": "; her anatomical right side faces the mirror, so the mark on her left cheek is turned away from it",
+    "BOTH": "; she faces the mirror, so in it the mark on her anatomical left cheek appears on the viewer's left"}
+
+
+WATER_CLAUSE = ("; she is seen reflected in still water here, so the picture is upside down while the mark stays on "
+                "her anatomical left cheek")
+
+
+def _reflection_clause(s, prompt=""):
+    """F-24, R4-10: the mirror swap for a reflection in a mirror, glass or window; still water flips it instead."""
+    if s is None or s.vis != "REFLECTION":
+        return ""
+    if WATER_REFLECTION_RE.search(prompt or "") and not MIRROR_SURFACE_RE.search(prompt or ""):
+        return WATER_CLAUSE
+    return MIRROR_CLAUSE
+
+
+def _g01_use(s, prompt=""):
+    use = G01_IDENTITY
     if s is not None and s.vis not in FACE_SEEN:
         use += "; her face stays exactly as hidden or distant as the prompt describes"
-    return use
+    return use + _reflection_clause(s, prompt)    # F-24: the prose path names the mirror swap too
+
+
+def _side_clause(e):
+    """F-24: the anatomical side of the canonical ghost a manifest entity shows (side LEFT / RIGHT / BOTH; NA: none),
+    for a clearly seen face only; a mirrored entity says it of the mirror."""
+    if e is None or e.get("face") != "CLEAR":
+        return ""
+    return (SIDE_CLAUSES_MIRRORED if e.get("mirrored") else SIDE_CLAUSES).get(e.get("side"), "")
 
 
 def _g02_use(s, exception):
     if exception or (s is not None and s.furious):
-        return "the required furious facial expression and sharp teeth"
-    return ("the approved furious-state facial anatomy and teeth; this scene is not furious, so never copy "
-            "its expression")
+        return G02_ATTACK
+    return G02_ANATOMY
 
 
-G03_USE = "the approved ghost body proportions, silhouette, hair length and posture, never its black garment"
+G03_USE = ("the approved ghost's body proportions, tall narrow silhouette, long thin limbs and hair length only; never "
+           "its black garment, neutral feet, pose or background")
 
 
 def _ghost_route(ep, n, reg, r, thumb):
@@ -2007,19 +3477,31 @@ def _ghost_route(ep, n, reg, r, thumb):
     row = reg.sightings[n]
     r.vis_conflict = "; ".join(x.diagnostic for x in row.values() if x.diagnostic)
     s = row.get(approved.key) if approved else None
+    if s is not None and s.visible and s.vis == "SHADOW":
+        # V11.23: only her shadow: no ghost portraits are attached and the frame is no anchor of any kind.
+        r.notes.append(f"{approved.label}: shadow only; no permanent ghost reference is attached and this frame "
+                       "establishes no ghost anchor")
+        s = None
     if s is not None and s.visible:
         st = reg.ghost[approved.key]
         face_seen, body_seen = s.vis in FACE_SEEN, s.vis in BODY_SEEN
         label = approved.label
-        # The face is established again only where the prompt explicitly shows it (a face close-up or a
-        # described face); a frame merely read as fully visible keeps Rule 4 and the existing IMG-G1.
-        if not st.first_done or st.g1 is None or (s.face_shown and st.face is None):
+        # The face is established again only where the prompt explicitly shows it (a face close-up or a described
+        # face): Rule 3 repeats at the first clear face while no trusted face anchor exists (V11.23, Requirement 16);
+        # a frame merely read as fully visible keeps Rule 4 and the existing IMG-G1.
+        face_needed = s.face_shown
+        if not st.first_done or st.g1 is None or (face_needed and st.face is None):
             r.rule = "RULE 3"
             r.first_ghost = not st.first_done
             why = ("first ghost frame after IMG-01" if not st.first_done else
                    "no sufficient episode ghost anchor yet" if st.g1 is None else
                    "first frame showing the ghost's face")
-            r.add("g01", asset="ghost_silent", role="SILENT GHOST FACE", use=_g01_use(s), evidence=f"Rule 3: {why}")
+            if thumb:
+                r.notes.append(f"BLOCK: the thumbnail shows {label}, but no earlier image established her "
+                               + ("identity" if st.g1 is None else "face") + "; a thumbnail uses the established episode "
+                               "identity, never the permanent portraits alone")
+            r.add("g01", asset="ghost_silent", role="SILENT GHOST FACE", use=_g01_use(s, ep.items[n]),
+                  evidence=f"Rule 3: {why}")
             r.add("g02", asset="ghost_furious", role="FURIOUS GHOST FACE", use=_g02_use(s, False),
                   evidence=f"Rule 3: {why}")
             r.add("g03", asset="ghost_full_body", role="GHOST FULL BODY", use=G03_USE, evidence=f"Rule 3: {why}")
@@ -2035,10 +3517,22 @@ def _ghost_route(ep, n, reg, r, thumb):
             r.furious = s.furious and face_seen
         else:
             r.rule = "RULE 4"
-            ident = st.identity
-            r.add("ghost_identity", image=ident, role=f"EPISODE GHOST ({label})",
-                  use=f"the episode ghost's canonical identity and regional attire ({label}): face, hair, garment, "
-                      "garment color and body", evidence=f"EPISODE_GHOST_ANCHOR IMG-{ident:02d}")
+            anchor_vis = reg.sightings[st.g1][approved.key].vis if st.g1 in reg.sightings else "NONE"
+            if st.face is not None or anchor_vis in FACE_SEEN:
+                ident = st.identity
+                r.add("ghost_identity", image=ident, role=f"EPISODE GHOST ({label})",
+                      use=f"the episode ghost's canonical identity and regional attire ({label}): face, hair, garment, "
+                          "garment color and body" + _reflection_clause(s, ep.items[n]),
+                      evidence=f"EPISODE_GHOST_ANCHOR IMG-{ident:02d}")     # R3-07: a mirror swaps left and right
+            else:
+                # V11.23: no frame has shown her face yet and this one does not show it either: the anchor guides only
+                # what it established (body, attire, hair), never a face.
+                ident = st.costume if st.costume is not None else st.g1
+                r.add("ghost_identity", image=ident, role=f"EPISODE GHOST BODY ({label})",
+                      use=f"the episode ghost's established body, regional attire, garment color and hair only "
+                          f"({label}); its face is not shown there, so never take a face from it",
+                      evidence=f"{'GHOST_COSTUME_ANCHOR' if st.costume is not None else 'GHOST_BODY_ANCHOR'} "
+                               f"IMG-{ident:02d} (no face anchor yet)")
             if body_seen and st.costume is not None and st.costume != ident:
                 r.add("ghost_wardrobe", image=st.costume, role=f"EPISODE GHOST WARDROBE ({label})",
                       use=f"the episode ghost's established regional attire, garment color, hair and body ({label})",
@@ -2243,7 +3737,10 @@ def _route(ep, n, reg):
 
 
 def _design(ep, n, episode):
-    """(registry key or None, design letter, reason, problem) for a thumbnail item."""
+    """(registry key or None, design id, reason, problem) for a thumbnail item. V11.23: the design is the story's
+    reserved selection (OWNER or least recently used, chosen before the prompts were written); an explicit request in
+    the prompt must name that same design, a prohibited design is never used and nothing is substituted. There is no
+    episode-number rotation any more."""
     text = ep.header(n) + " " + ep.items[n]
     requested = list(_poster_requests(text))
     letters = [letter for a, b, letter in _design_mentions(text, tuple(ep.design_map)) if not _neg_use(text, a, b)]
@@ -2251,7 +3748,7 @@ def _design(ep, n, episode):
         target = ep.design_map.get(letter)
         if target is None:
             return None, letter, "", (f"Design {letter} is requested but only Designs "
-                                      f"{', '.join(sorted(ep.design_map))} are defined")
+                                      f"{', '.join(sorted(ep.design_map, key=_natural_key))} are registered")
         kind, value = resolve_token(target)
         if kind != "asset" or value not in POSTER_ASSETS:
             return None, letter, "", f"Design {letter} maps to {target!r}, which is not a registered poster"
@@ -2260,21 +3757,34 @@ def _design(ep, n, episode):
     if len(requested) > 1:
         names = " and ".join(REFERENCE_ASSETS[k] for k in requested)
         return None, "", "", f"two thumbnail designs requested ({names}); a thumbnail uses exactly one poster"
+    selection = ep.selection or {}
+    reserved = selection.get("design")
+    mode = selection.get("design_mode", "AUTO")
+    rid = selection.get("reservation_id", "SIMULATED")
     if requested:
         key = requested[0]
-        return key, _design_letter(ep, key), "explicit request in the thumbnail prompt", ""
+        design = _design_letter(ep, key)
+        if reserved and design != reserved:
+            return None, design, "", (f"the thumbnail prompt asks for Design {design}, but Design {reserved} is "
+                                      f"reserved for this story ({mode}, {rid}); an approved selection is never "
+                                      "changed silently: correct the prompt or revise the reservation explicitly "
+                                      "(--reserve --revise)")
+        return key, design, "explicit request in the thumbnail prompt" + (f" (reserved {rid})" if reserved else ""), ""
     if NO_POSTER_RE.search(text):
         return None, "", "the thumbnail prompt asks for no poster reference", ""
-    if not episode:
-        return None, "", "", "the episode number is unknown, so the design rotation cannot be applied"
-    letter = {1: "A", 2: "B", 0: "C"}[episode % 3]
-    key = resolve_token(ep.design_map.get(letter, DESIGN_POSTERS[letter]))[1]
-    return key, letter, f"rotation: episode {episode} % 3 = {episode % 3} -> Design {letter}", ""
+    if not reserved:
+        return None, "", "", ("no thumbnail design is reserved for this story: the dry run simulates one and the live "
+                              "run reserves one before the first image (or run --reserve)")
+    key = REGISTRY.poster_key(reserved)
+    if key is None:
+        return None, reserved, "", f"the reserved Design {reserved} is not registered in the current registry"
+    why = selection.get("reasons", {}).get("design", "")
+    return key, reserved, f"reserved {mode} selection {rid}" + (f": {why}" if why else ""), ""
 
 
 def _design_letter(ep, key):
-    return next((letter for letter, target in sorted(ep.design_map.items()) if resolve_token(target)[1] == key),
-                POSTER_DESIGN.get(key, ""))
+    return next((letter for letter, target in sorted(ep.design_map.items(), key=lambda x: _natural_key(x[0]))
+                 if resolve_token(target)[1] == key), POSTER_DESIGN.get(key, ""))
 
 
 # "no text, no captions", "without any letters or title": a negation also covers text words joined to it.
@@ -2310,10 +3820,8 @@ def _in_prompt_refs(ep, n):
     """Registered filenames and IMG-NN named in the prompt: (includes, excludes)."""
     prompt, inc, exc = ep.items[n], [], []
     spans = []
-    for key, name in REFERENCE_ASSETS.items():
-        stem = name.rsplit(".", 1)[0]
-        for m in re.finditer(re.escape(stem) + r"(?:\.(?:png|jpe?g))?", prompt, re.I):
-            spans.append((m.start(), m.end(), ("asset", key)))
+    for m in FILE_NAME_RE.finditer(prompt):
+        spans.append((m.start(), m.end(), ("asset", FILE_NAME_INDEX[m[1].casefold()][0])))
     for m in IMG_TOKEN_RE.finditer(prompt):
         if not any(a <= m.start() < b for a, b, _ in spans):
             spans.append((m.start(), m.end(), ("image", int(m[1]))))
@@ -2416,6 +3924,7 @@ def plan_item(ep, n, reg, episode=None):
     approved_s = reg.sightings[n].get(ep.approved_ghost.key) if ep.approved_ghost else None
     prompt_poster = planned_poster = None      # a poster the thumbnail prompt itself selects is never overridden
     if plan.thumbnail:
+        plan.blocked += list(getattr(ep, "design_conflicts", []))
         key, letter, why, problem = _design(ep, n, episode)
         plan.design_reason, planned_poster = why, key
         if problem:
@@ -2423,19 +3932,9 @@ def plan_item(ep, n, reg, episode=None):
         elif key is not None:
             if why.startswith("explicit"):
                 prompt_poster = key
-            if ("asset", key) in plan.exclusions and why.startswith("rotation"):
-                # The blueprint forbids the rotation's poster: the next design in A, B, C order replaces it.
-                order = ["A", "B", "C"]
-                for step in (1, 2):
-                    nxt = order[(order.index(letter) + step) % 3]
-                    alt = resolve_token(ep.design_map.get(nxt, DESIGN_POSTERS[nxt]))[1]
-                    if alt in POSTER_ASSETS and ("asset", alt) not in plan.exclusions:
-                        why = f"{why}, excluded by the blueprint -> Design {nxt}"
-                        key, letter, planned_poster = alt, nxt, alt
-                        plan.design_reason = why
-                        break
             if ("asset", key) in plan.exclusions:
-                plan.notes.append(f"Design {letter} ({REFERENCE_ASSETS[key]}) excluded by the blueprint; no poster attached")
+                plan.blocked.append(f"Design {letter} ({REFERENCE_ASSETS[key]}) is prohibited by the blueprint; another "
+                                    "design is never substituted for a reserved one: revise the reservation explicitly")
             else:
                 route.add("poster", asset=key, role=f"THUMBNAIL COMPOSITION (DESIGN {letter})", use=POSTER_USE,
                           evidence=why)
@@ -2459,6 +3958,9 @@ def plan_item(ep, n, reg, episode=None):
                 exact = True
                 continue
             for token, role in tokens:
+                problem = _phase_conflict(ep, token)
+                if problem:
+                    plan.blocked.append(problem)
                 explicit.append((_token_ident(token, reg, n), role))
         if len(include_bodies) > 1:
             plan.notes.append(f"{len(include_bodies)} REF directives combined in order")
@@ -2481,6 +3983,10 @@ def plan_item(ep, n, reg, episode=None):
         plan.origin = "prompt REFERENCE IMAGE labels" + (" + REF directive" if include_bodies else "")
         plan.numbered = True
         plan.label_count = len(targets)
+    for m in FILE_NAME_RE.finditer(prompt):
+        problem = _phase_conflict(ep, m[0])
+        if problem and problem not in plan.blocked:
+            plan.blocked.append(problem)
     for ident in prompt_inc:
         if ident not in [i for i, _ in explicit]:
             explicit.append((ident, ""))
@@ -2612,8 +4118,9 @@ def plan_item(ep, n, reg, episode=None):
         if len(posters) > 1:
             plan.blocked.append(f"two thumbnail designs requested ({names}); a thumbnail uses exactly one poster")
         elif prompt_poster and posters and posters[0] != prompt_poster:
-            plan.blocked.append(f"the thumbnail prompt selects {REFERENCE_ASSETS[prompt_poster]} but a REF line names "
-                                f"{names}; a thumbnail uses exactly one poster")
+            plan.blocked.append(f"the thumbnail prompt selects Design {POSTER_DESIGN.get(prompt_poster, '?')} "
+                                f"({REFERENCE_ASSETS[prompt_poster]}) but a REF line names {names}; a thumbnail uses "
+                                "exactly one poster")
         # Reported design = the poster actually uploaded.
         plan.poster = posters[0] if posters else None
         plan.design = _design_letter(ep, plan.poster) if plan.poster else None
@@ -2623,6 +4130,17 @@ def plan_item(ep, n, reg, episode=None):
         elif plan.poster is None and planned_poster is not None:
             plan.design_reason = "no poster uploaded (exhaustive REF list or exclusion)"
     return plan
+
+
+def _phase_conflict(ep, token):
+    """A token that names a view file of another ghost phase than the story's locked phase (Requirement 06: phases are
+    never mixed in one episode)."""
+    phase = token_phase(token)
+    locked = (getattr(ep, "selection", None) or {}).get("phase")
+    if phase is None or phase == locked:
+        return ""
+    return (f"{token.strip()} is a view of ghost phase {phase}, but this story's ghost phase is "
+            f"{locked or 'not reserved'}; phases are never mixed in one episode (reserve that phase explicitly)")
 
 
 def _ident_name(ident):
@@ -2662,11 +4180,53 @@ def _validate(plan, ep):
             plan.blocked.append(f"IMG-{m:02d} is a thumbnail; its typography may not guide story image IMG-{plan.n:02d}")
 
 
-def plan_episode(items, details, cfg, episode=None, slug=None, unavailable=frozenset()):
+def story_design_requests(ep):
+    """(requested design ids, prohibited design ids) that the thumbnail items of one story state themselves."""
+    requested, prohibited = [], []
+    for n in sorted(ep.thumbs):
+        text = ep.header(n) + " " + ep.items[n]
+        for key in _poster_requests(text):
+            requested.append(POSTER_DESIGN.get(key) or _design_letter(ep, key))
+        for a, b, letter in _design_mentions(text, tuple(ep.design_map)):
+            if not _neg_use(text, a, b) and letter in ep.design_map:
+                kind, value = resolve_token(ep.design_map[letter])
+                if kind == "asset" and value in POSTER_ASSETS:
+                    requested.append(POSTER_DESIGN.get(value, letter))
+        for key in _design_negations(ep, text):
+            prohibited.append(POSTER_DESIGN.get(key) or _design_letter(ep, key))
+        # A poster the owner's REF or EXCLUDE line names for the thumbnail is the owner's request or prohibition too.
+        for kind, body in _directives(ep, n):
+            for token, _ in split_tokens(body):
+                what, value = resolve_token(token)
+                if what == "asset" and value in POSTER_ASSETS:
+                    (prohibited if kind == "exclude" else requested).append(POSTER_DESIGN.get(value))
+    return list(dict.fromkeys(d for d in requested if d)), list(dict.fromkeys(d for d in prohibited if d))
+
+
+def offline_selection(ep):
+    """V11.23: the selection of a story planned without the agent state (unit tests and helpers): Phase 01 and the
+    story's own explicit design, else the first registry-enabled design it does not prohibit. Labelled SIMULATED; the
+    dry run and the live run always pass the selection made with the verified library and the usage history."""
+    requested, prohibited = story_design_requests(ep)
+    design = requested[0] if len(requested) == 1 and requested[0] not in prohibited else None
+    reason = "explicit request in the thumbnail prompt" if design else ""
+    if design is None and not requested:
+        design = next((d for d, a in REGISTRY.designs.items() if a.enabled and d not in prohibited), None)
+        reason = "first registry-enabled design (no reservation, empty usage history)"
+    phase = next((pid for pid, p in REGISTRY.phases.items() if p["enabled"]), None)
+    return {"phase": phase, "identity": REGISTRY.phases[phase]["identity"] if phase else None, "phase_mode": "AUTO",
+            "design": design, "design_mode": "OWNER" if requested else "AUTO", "excluded_designs": prohibited,
+            "reservation_id": "SIMULATED", "reasons": {"design": reason, "phase": "first registry-enabled phase"}}
+
+
+def plan_episode(items, details, cfg, episode=None, slug=None, unavailable=frozenset(), selection=None):
     """Deterministic routing for every image, built in strict numeric order (anchors only from earlier images).
-    unavailable: existing images that must not guide any other image (kept, not eligible as references)."""
+    unavailable: existing images that must not guide any other image (kept, not eligible as references).
+    selection (V11.23): the story's reserved or simulated ghost phase and thumbnail design; without one the planner
+    simulates the registry's first eligible design for this story's own requests and exclusions (unit tests)."""
     ep = EpisodeText(items, details.get("rows", []), details.get("text", ""), cfg)
-    ep.source = (items, details, cfg, episode, slug)
+    ep.source = (items, details, cfg, episode, slug, selection)
+    ep.selection = selection if selection is not None else offline_selection(ep)
     ep.unavailable = frozenset(unavailable)
     ep.usable = [n for n in ep.story if n not in ep.unavailable]
     analyze_ghosts(ep, cfg)
@@ -2677,7 +4237,8 @@ def plan_episode(items, details, cfg, episode=None, slug=None, unavailable=froze
     first_after = None
     if primary is not None:
         first_after = next((n for n in sorted(items) if n > 1 and n not in ep.thumbs and
-                            reg.sightings[n][primary.key].visible), None)
+                            reg.sightings[n][primary.key].visible and
+                            not (primary.approved and reg.sightings[n][primary.key].vis == "SHADOW")), None)
     for n in sorted(items):
         plan = plan_item(ep, n, reg, episode)
         plan.is_first_ghost = n == first_after
@@ -2774,7 +4335,7 @@ WO_GALI_GHOST_LINE_RE = re.compile(
     r"(?:NONE|OFF|NO|DISABLED?)\b", re.I | re.M)
 GHOST_PART_AFTER_RE = re.compile(
     r"^(?:['’]s)?\s+(?:[\w-]+\s+){0,3}?(?:hand|hands|fingers?|feet|foot|arms?|nails?|legs?|eyes?|eye|knuckles?|"
-    r"wrists?|palms?|toes?|hem)\b", re.I)
+    r"wrists?|palms?|toes?|hem|thumbs?|fingernails?|talons?|claws?|fists?|forearms?|soles?|heels?)\b", re.I)
 # "the bride's pale face" (possessive; the "'s" may sit inside the mention match) or "turns to face Riya".
 # "the bride with her face and heels pointing up toward the lane" says where the face points, not that it is seen.
 GHOST_FACE_AFTER_RE = re.compile(r"^(?:['’]s)?\s+(?:[\w-]+\s+){0,2}?face\b", re.I)
@@ -2785,6 +4346,11 @@ GHOST_PART_BEFORE_RE = re.compile(
     r"\b(?P<part>hand|hands|fingers|finger|fist|feet|foot|arm|arms|nails?|palm|wrist|shadow|reflection|silhouette|"
     r"sleeve|hem|hair|eye|eyes|toes|legs?|knuckles|shape|outline|blur)\s+of\s+(?:the\s+|a\s+|an\s+)?$", re.I)
 GHOST_FACE_BEFORE_RE = re.compile(r"\b(?:face|head|eyes and face)\s+of\s+(?:the\s+)?$", re.I)
+# V11.23 (Requirement 19): "the ghost's shadow / silhouette / outline" is no picture of her (SHADOW: no portraits, no
+# anchor); "the ghost's footprints / handprint", "a handprint of the ghost" is a visual trace only (no sighting). Her
+# voice, whisper, scream or footsteps stay with the V11.22 sound rules. The evidence patterns are defined after the
+# action vocabulary (GHOST_EVIDENCE_AFTER_RE, GHOST_EVIDENCE_BEFORE_RE).
+SHADOW_WORDS_RE = re.compile(r"shadows?|silhouettes?|outlines?", re.I)
 # "waits, hidden and unseen" is hidden; "watches, unseen by Riya" or "stands, invisible to Riya" is on screen
 # (another character cannot see her), and a comma further back belongs to another clause.
 _HIDDEN_WORDS = r"(?<!half )(?<!partly )(?<!partially )(?:hidden\b(?!\s+face)|hides\b|out of sight|cannot be seen|" \
@@ -2812,14 +4378,15 @@ GHOST_DISTANT_RE = re.compile(
     r"\b(?:far|farther|further|distant|distance|small|tiny|background|faint|faintly|blurred|soft[- ]focus|"
     r"out of focus|three lamps|two lamps|far end)\b", re.I)
 GHOST_BACK_RE = re.compile(
-    r"\b(?:with (?:her|his|its) back (?:to|toward|towards|turned)|(?<!down )(?<!down his )(?:her|his|its) back (?:is )?"
-    r"(?:still )?(?:stays )?(?:to|toward|towards|turned)|back turned|"
+    r"\b(?:with (?:her|his|its) back (?:(?:squarely|directly|fully|half|partly|slightly|completely|firmly|straight) )?"
+    r"(?:to|toward|towards|turned)|(?<!down )(?<!down his )(?:her|his|its) back (?:is )?"
+    r"(?:still )?(?:stays )?(?:(?:squarely|directly|fully|completely) )?(?:to|toward|towards|turned)|back turned|"
     r"(?:seen|viewed|shown|drawn|shot|framed)\b[^.,;]{0,25}\bfrom (?:just )?behind|"
     r"from (?:just )?behind (?:the|her|his|its) (?:head|back|shoulders?)|"
     r"(?:veil|ghunghat|ghoonghat|pallu|dupatta|hair) (?:hiding|covering|hides|covers|conceals|concealing) "
     r"(?:all of )?(?:her|his|its) face|hair\b[^.;:]{0,40}?\b(?:over|across|in front of) (?:her|his|its) face|"
     r"face (?:is |stays |remains |kept |still |always |completely |fully |entirely )*(?:hidden|covered|veiled|"
-    r"obscured|concealed)|(?:her|his|its) (?:hidden|veiled|covered|unseen) face|"
+    r"obscured|concealed|turned away|averted)|(?:her|his|its) (?:hidden|veiled|covered|unseen|averted) face|"
     r"(?:does not|doesn't|never) show (?:her|his|its) face|faceless)\b", re.I)
 BODY_PART_WORD_RE = re.compile(r"\b(?:hip|hips|waist|feet|foot|hand|hands|fingers|hem|legs?|toes|shoulder|knees?|"
                                r"ankles?|wrists?|nails|heels)\b", re.I)
@@ -3203,7 +4770,10 @@ NONVISUAL_LEAD_RE = re.compile(
     r"heard\s+(?:about|of)|reads?\s+about|tells?\s+(?:\w+\s+){0,2}?(?:about|of)|told\s+(?:\w+\s+){0,2}?(?:about|of)|"
     r"warns?\s+(?:\w+\s+){0,2}?(?:about|of)|warned\s+(?:\w+\s+){0,2}?(?:about|of)|stories\s+(?:about|of)|"
     r"rumou?rs?\s+(?:about|of)|news\s+(?:about|of)|jokes?\s+about|thinks?\s+about|wonders?\s+about|"
-    r"dreams?\s+(?:about|of))\s+(?:the\s+|a\s+|an\s+|that\s+|this\s+)?$", re.I)
+    r"dreams?\s+(?:about|of))\s+(?:the\s+|a\s+|an\s+|that\s+|this\s+)?$|"
+    # V11.23: "We only hear the ghost whispering", "you can only hear the ghost": heard, not seen
+    r"\b(?:we|you|they|he|she|the\s+(?:viewer|audience|protagonist|narrator))\s+(?:can\s+|could\s+)?(?:only|just|"
+    r"merely)\s+(?:hear|hears|heard)\s+(?:the\s+|a\s+|an\s+)?$", re.I)
 # V11.22: "waits by the window", "waits for him in the doorway"; not "waits outside" or "waits in the next room".
 _WAITS_HERE = (r"wait(?:s|ing)?\s+(?:for\s+(?:him|her|them|us|me|(?:the|his|her)\s+[\w-]+|[A-Z][a-z]+)\s+)?"
                r"(?!outside\b|elsewhere\b|(?:in|inside)\s+(?:the\s+|an?\s+)?(?:next|another|other|"
@@ -3263,6 +4833,116 @@ PRESENCE_RE = re.compile(
     rf"stares?|staring|kneels?|kneeling|attacks?|attacking|clutch(?:es|ing)|lurks?|lurking|{_WAITS_HERE}|"
     rf"{_IS_PLACED})\b",
     re.I)
+# V11.23 (Requirement 19; review rounds 2-5): the possessive phrase decides ("the ghost's ... <evidence noun>").
+# - Only modifiers before the noun ("long, crooked", "eerie", "fresh", "wet", "bloody", "muddy foot-prints"): her
+#   shadow, silhouette or outline (SHADOW) or a trace of her (no sighting).
+# - A part of her body, her figure, face, smile, gaze or a garment there shows that part ("the ghost's figure stands in
+#   shadow", "the ghost's finger traces a symbol", "the ghost's feet leave wet prints"), except prints of a part
+#   ("the ghost's bloody thumb prints", "muddy sole prints"): a trace.
+# - Anything else that reaches an evidence noun ("long and thin shadow", "reflection and shadow", "presence casts
+#   shadows", "traces a line"): unclear, BLOCK_FOR_REVIEW. A compound ("shadow-black eyes") or a longer word
+#   ("shadowy") is no evidence noun.
+_BODY_OR_BELONGING = (
+    r"face|faces|head|eyes?|eyelids?|eyebrows?|lashes|pupils?|mouth|lips?|teeth|fangs?|tongue|jaws?|nose|cheeks?|chin|"
+    r"forehead|brows?|temples?|ears?|skin|hair|neck|throat|shoulders?|arms?|forearms?|elbows?|wrists?|hands?|fists?|"
+    r"palms?|fingers?|fingertips?|fingernails?|thumbs?|nails?|claws?|talons?|knuckles?|chest|back|body|bodies|torso|"
+    r"belly|waist|hips?|thighs?|legs?|knees?|calf|calves|ankles?|feet|foot|soles?|heels?|toes?|figure|form|frame|"
+    r"limbs?|bones?|spine|ribs?|veins?|blood|gaze|glare|stare|smile|grin|expression|reflection|visage|features|"
+    r"apparition|braids?|plaits?|tresses|locks|shroud|cloak|rags|kurta|kurti|lehenga|ghagra|choli|blouse|salwar|"
+    r"petticoat|odhni|dupatta|chunni|"
+    r"chunari|sari|saree|veil|ghunghat|ghoonghat|shawl|scarf|stole|pallu|dress|gown|robe|garments?|clothes|clothing|"
+    r"sleeves?|hem|bangles?|anklets?|payal|jewel\w*|necklace|earrings?")
+BODY_WORD_RE = re.compile(rf"(?:{_BODY_OR_BELONGING})", re.I)
+_NOT_A_MODIFIER = (
+    r"(?:the|a|an|this|that|these|those|of|in|on|at|into|onto|across|through|over|under|behind|beside|by|from|to|"
+    r"toward|towards|with|without|within|against|along|around|near|above|below|beneath|upon|and|or|but|as|while|when|"
+    r"where|who|which|is|are|was|were|be|been|being|has|have|had|her|his|its|their|she|he|it|they|cast|casts|leave|"
+    rf"leaves|make|makes|throw|throws|forms|creates?|becomes?|lies|burns|drips|{_SHOWN_ACTION}(?:s|es))")
+_EVIDENCE_NOUN = (r"(?P<what>shadows?|silhouettes?|outlines?|foot[\s-]?prints?|hand[\s-]?prints?|palm[\s-]?prints?|"
+                  r"finger[\s-]?prints?|prints?|traces?)(?![\w'’-])")
+# The possessive phrase up to the first evidence noun (at most eight words, within its clause).
+GHOST_EVIDENCE_NEAR_RE = re.compile(rf"^(?:['’]s)?\s+(?P<words>(?:[^\s.;:!?]+\s+){{0,10}}?){_EVIDENCE_NOUN}", re.I)
+PLACE_WORDS_RE = re.compile(r"\b(?:the|a|an|of|in|into|on|onto|at|from|through|across|under|behind|beneath|within|"
+                            r"among|toward|towards|over|by|with)\b", re.I)
+FIGURE_IS_SHADOW_RE = re.compile(
+    r"^(?:['’]s)?\s+(?:[\w'’-]+\s+){0,2}?(?:figure|form|body|shape|presence)\s+(?:is|appears|remains|becomes|stays)\s+"
+    r"(?:only|just|nothing\s+but|no\s+more\s+than|merely|little\s+more\s+than)\s+(?:a|an)\s+(?:[\w'’-]+\s+){0,2}?"
+    r"(?P<what>shadow|silhouette|outline)\b(?!\s+of\b)", re.I)
+# After "<part> prints" a trace is certain only before one of these ("the ghost's bloody thumb prints smear ...").
+PRINTS_THEN_RE = re.compile(r"\s*(?:[,.;:!?]|$|(?:smear|smears|cover|covers|lead|leads|mark|marks|stain|stains|line|"
+                            r"lines|dot|dots|glisten|glistens|show|shows|appear|appears|remain|remains|run|runs|trail|"
+                            r"trails|are|is|on|across|along|in|over|near|beside|by|under|beneath|around|up|down)\b)",
+                            re.I)
+# An evidence word followed by its object is a verb ("traces a line", "shadows Ravi's face").
+EVIDENCE_AS_VERB_RE = re.compile(r"\s+(?:(?i:a|an|the|his|her|their|its|my|your|our|him|them|it|this|that|these|those|"
+                                 r"every|each)\b|[A-Z][a-z]+\b)")
+# "the shadow of the ghost", "a wet handprint of the ghost", "faint traces of the ghost", "the shadow cast by the
+# ghost"; "a trace of the ghost's face / figure" is her, faintly seen (not "... muddy feet face the door", "... body
+# heat").
+GHOST_EVIDENCE_BEFORE_RE = re.compile(
+    r"\b(?P<what>shadows?|silhouettes?|outlines?|foot[\s-]?prints?|hand[\s-]?prints?|palm[\s-]?prints?|"
+    r"finger[\s-]?prints?|prints?|traces?)\s+(?:of|(?:(?<=prints\s)|(?<=print\s)|(?<=traces\s)|(?<=trace\s))from|"
+    r"belonging\s+to|(?:cast|left|made|thrown)(?:\s+behind)?\s+by|"
+    r"of\s+(?:a|an|the)\s+(?:[\w'’-]+\s+)?(?:woman|girl|lady|bride|widow|figure|person)\s*,)\s+"
+    r"(?:the\s+|a\s+|an\s+)?$", re.I)
+GHOST_EVIDENCE_APPOSITIVE_RE = re.compile(
+    r"\b(?P<what>shadows?|silhouettes?|outlines?|foot[\s-]?prints?|hand[\s-]?prints?|palm[\s-]?prints?|"
+    r"finger[\s-]?prints?|prints?|traces?)\s*[,(—–-]\s*(?:the\s+|a\s+|an\s+)?$", re.I)
+_FACE_OR_FIGURE = r"face|figure|body|form|eyes?|visage|features|lips|mouth|smile|gaze|apparition"
+TRACE_OF_HER_RE = re.compile(
+    rf"^(?:['’]s)?\s+(?:(?!(?:{_BODY_OR_BELONGING})(?![\w'’-]))[\w'’-]+\s+|(?:{_FACE_OR_FIGURE})\s+(?:and\s+)?){{0,3}}?"
+    rf"(?:face|figure|body|form|eyes?|visage|features|apparition)(?![\w'’-])"
+    r"(?!\s+(?:a|an|the|heat|warmth|odou?r|smell|scent|temperature|print|prints|marks?|paint|powder|makeup|cream|"
+    r"mask|fluids?|sweat|stains?|dust|ash|imprint)\b)(?!\s*[,(—–-]\s*(?:a|an|the|two|three|some|few)\s+"
+    r"(?:(?!(?:glowing|burning|shining|blazing|gleaming|staring|blinking|living)\b)[\w'’-]+\s+){0,2}?"
+    r"(?:outlines?|shadows?|silhouettes?|prints?|stains?|marks?|imprints?|shapes?|smudges?|"
+    r"streaks?|smears?|spots?|blotch(?:es)?|drops?)\b)", re.I)
+# Pronouns after her shadow, silhouette, outline or a trace of her (review rounds 2-5). Every 'she' (also "she's",
+# "she herself") counts except a plain statement that she is not visible or a sound with nothing after it ("while she
+# screams", "she screams somewhere in the house"); every 'her' counts except her shadow, silhouette, outline or prints.
+_SOUND_VERB = (r"(?:scream|shriek|wail|whisper|laugh|giggle|cackle|cr(?:y|ie)|sob|moan|groan|hum|sing|call|speak|say|"
+               r"mutter|murmur|sigh|howl|hiss|chant|weep|croon|keen|whimper)")
+SHE_CLAUSE_RE = re.compile(
+    r"\bshe(?:['’](?:s|ll|d))?\b(?:\s+herself\b)?\s*,?\s+(?:(?:[a-z]+ly|now|still|then|again|just|already|once\s+more)"
+    r"\s*,?\s+){0,3}(?P<verb>[a-z][\w'’-]*)", re.I)
+SHE_NOT_VISIBLE_RE = re.compile(
+    r"(?:\bshe(?:['’]s)?\s+(?:is\s+|stays\s+|remains\s+)?(?:not|never|nowhere)\s+(?:to\s+be\s+)?(?:visible|seen|shown|"
+    r"in\s+(?:the|this)\s+(?:frame|shot|image|picture))\b|\bshe\s+cannot\s+be\s+seen\b|\bshe\s+(?:is|stays|remains)\s+"
+    r"(?:invisible|unseen|off[\s-]?(?:screen|camera|frame)|out\s+of\s+(?:frame|sight|view))\b)"
+    r"(?!\s+(?:to|by|from)\s+(?!(?:the\s+)?(?:camera|viewer|audience)\b))", re.I)
+SOUND_ONLY_AFTER_RE = re.compile(r"\s*(?:[.!?]?\s*$|(?:somewhere|(?:from\s+)?(?:far\s+)?(?:away|outside|elsewhere|"
+                                 r"upstairs|downstairs))\b[^,;:]*$)", re.I)
+HER_WORD_RE = re.compile(
+    r"\bhers?\b(?!\s+(?:own\s+)?(?:shadows?|silhouettes?|outlines?|foot[\s-]?prints?|hand[\s-]?prints?|prints?)"
+    r"(?![\w'’-]))", re.I)
+SHE_WORD_RE = re.compile(r"\bshe(?:['’](?:s|ll|d))?\b", re.I)
+CONTRAST_AFTER_RE = re.compile(r"\b(?:but|yet|though|although|however|instead|while|still|only|except|save)\b", re.I)
+# UP: after her shadow or trace, a part of a body nobody owns at the head of a clause ("A grey hand reaches out", "Inside,
+# two glowing amber eyes stare", "Long black hair hangs from the ceiling", "A face presses against the window").
+LOOSE_PART_RE = re.compile(
+    r"(?:^|[.;:!?]\s+|,\s+|\b(?:and|while|as|then|inside|outside|behind|above|below|beneath|under|suddenly)\s*,?\s+)"
+    r"(?:(?:a|an|one|two|some|the)\s+)?(?P<lead>(?:[\w'’-]+\s+){0,3}?)(?P<part>hands?|fingers?|arms?|faces?|eyes|hair|"
+    r"feet|foot|figure|head|legs?|claws?|nails)\b", re.I)
+# Something nobody names that may be her ("Something with long black hair crouches", "a dark figure stands").
+SOMETHING_RE = re.compile(r"\b(?:something|someone|somebody|(?:a|an|one|the|two|three|several|some)\s+"
+                          r"(?:[\w'’-]+\s+){0,2}?(?:figures?|shapes?|forms?|presences?|apparitions?|entit(?:y|ies)|"
+                          r"spirits?|creatures?|things?))\b(?![\w'’-])", re.I)
+# 'her' not followed by a plain noun phrase: an object ("sees her standing", "turns to face her", "off her").
+OBJECT_HER_AFTER_RE = re.compile(
+    r"\s*(?:[,.;:!?)]|$)|\s+(?:[a-z]+ing\b|by|from|with|to|into|toward|towards|as|while|and|or|in|on|at|up|down|back|"
+    r"away|close|tight|tightly|again|off|out|over|under|against|onto|across|through|behind|before|for|so|too|there|here|"
+    r"now|is|was|who|that|which|than)\b", re.I)
+# Humans do not do this: the 'she' is the ghost (or unclear), never the woman named before it.
+GHOSTLY_PLACE_RE = re.compile(
+    r"\b(?:upside[\s-]down|(?:from|on|across|along)\s+the\s+ceiling|through\s+the\s+(?:wall|door|floor|mirror|glass)|"
+    r"in\s+mid[\s-]?air|levitat\w*|without\s+touching\s+the\s+(?:floor|ground)|reversed\s+feet|feet\s+(?:turned|"
+    r"pointing)\s+backwards?|backward[\s-]facing\s+feet)\b", re.I)
+# R4-10: a mirror or a window swaps left and right; still water flips the picture upside down instead.
+WATER_REFLECTION_RE = re.compile(r"\b(?:pond|puddle|lake|river|stream|pool|ghat|water)\b|\b(?:the|a|an|old|dry|village|"
+                                 r"stone|deep|ancient|abandoned)\s+well\b(?![\w'’-])(?!\s+(?:lit|kept|known|dressed|made|built)\b)|"
+                                 r"\bwell(?:['’]s|\s+water)\b",
+                                 re.I)
+MIRROR_SURFACE_RE = re.compile(r"\b(?:mirrors?|glass|window|windowpane|screen|wardrobe\s+door)\b", re.I)
 # "at midnight", "every night", "every full moon", "last night", "used to", "the villagers say": a habit, the past or
 # a story, not this image ("once again" and "as though she would strike" are this image).
 NOT_NOW_RE = re.compile(
@@ -3837,10 +5517,11 @@ BACK_VIEW_RE = re.compile(
 # V11.22: her face is said not to be seen ("her face is not shown", "her face is never seen", ", her face never
 # visible", "we never see her face").
 HIDDEN_FACE_RE = re.compile(
-    r"\b(?:her|its|the\s+ghost['’]s)\s+(?:[\w-]+\s+)?face\s+(?:(?:is|stays|remains)\s+)?(?:still\s+|completely\s+|"
-    r"always\s+)?"
+    r"\b(?:her|its|the\s+ghost['’]s)\s+(?:[\w-]+\s+)?face\s+(?:(?:is|stays|remains|keeps)\s+)?(?:still\s+|completely\s+|"
+    r"always\s+|fully\s+|entirely\s+)?"
     r"(?:not\s+(?:shown|visible|seen|revealed|in\s+(?:the\s+)?(?:frame|shot|view))|never\s+(?:shown|seen|visible|"
-    r"revealed)|out\s+of\s+(?:frame|view|shot))|\b(?:her|its)\s+face\s+(?:cannot|can['’]t|could\s+not)\s+be\s+seen|"
+    r"revealed)|out\s+of\s+(?:frame|view|shot)|hidden|concealed|obscured|unseen|turned\s+away|averted|"
+    r"in\s+(?:the\s+)?(?:dark|darkness|shadow|shadows)\b)|\b(?:her|its)\s+face\s+(?:cannot|can['’]t|could\s+not)\s+be\s+seen|"
     r"\b(?:we|you|the\s+(?:viewer|audience|camera))\s+(?:never|do\s+not|don['’]t|cannot|"
     r"can['’]t)\s+see\s+(?:her|its)\s+"
     r"face\b", re.I)
@@ -4145,6 +5826,9 @@ def _entity_mentions(ep, n, entity):
                 if _not_a_ghost(prompt, m) or any(rx2.search(prompt[max(0, m.start() - 40):m.end() + 40])
                                                   for rx2 in ep.alias_res if entity.key != "wo_gali"):
                     continue
+                # V11.23 (Test C): "a second ghost", "another ghost" is by its own words not this ghost.
+                if OTHER_GHOST_LEAD_RE.search(prompt[max(0, m.start() - 40):m.start()]):
+                    continue
                 # A generic word inside a named ghost's description ("the red bride, a tall female ghost in ...")
                 # is part of that mention, whichever ghost it is.
                 start = next((x for x, y, _ in ep.sentences[n] if x <= m.start() < y), 0)
@@ -4201,6 +5885,203 @@ def _prominent(ep, n, m, level):
     return unique and not POSITIONAL_LEAD_RE.search(prompt[max(a, m.start() - 25):m.start()])
 
 
+def _possessive_evidence(tail):
+    """The possessive phrase after "the ghost's" (tail): None (no evidence noun in it, or a part of her body shows),
+    ('evidence' | 'trace' | 'unclear', what, words)."""
+    only = FIGURE_IS_SHADOW_RE.match(tail)
+    if only:
+        return "evidence", only["what"].lower(), " ".join(tail[:only.end()].split())   # "figure is only a shadow"
+    near = GHOST_EVIDENCE_NEAR_RE.match(tail)
+    if near is None:
+        return None
+    words = near["words"]
+    tokens = re.findall(r"[\w'’-]+", words)
+    what = " ".join(near["what"].lower().split())
+    text = " ".join(tail[:near.end() + 40].split())
+    as_verb = EVIDENCE_AS_VERB_RE.match(tail[near.end():])
+    body = [t for t in tokens if BODY_WORD_RE.fullmatch(t)]
+    if body:
+        if as_verb or not BODY_WORD_RE.fullmatch(tokens[-1]):
+            return None                  # "the ghost's finger traces a symbol", "the ghost's feet leave wet prints"
+        if (re.search(r"prints?$", what) and all(not BODY_WORD_RE.fullmatch(t) for t in tokens[:-1]) and
+                all(not re.fullmatch(_NOT_A_MODIFIER, t, re.I) for t in tokens) and
+                PRINTS_THEN_RE.match(tail[near.end():])):
+            return "trace", what, text   # "the ghost's bloody thumb prints smear the mirror" (not "... prints words")
+        return "unclear", what, text     # "the ghost's cold, bony thumbs trace circles", "bloody knee traces"
+    clean = all(not re.fullmatch(_NOT_A_MODIFIER, t, re.I) for t in tokens)
+    spaced = re.search(r"\s", what) is not None          # "finger prints": a noun only before PRINTS_THEN_RE
+    if clean and not as_verb and len(tokens) <= 6 and (not spaced or PRINTS_THEN_RE.match(tail[near.end():])):
+        return "evidence", what, text
+    # "long and thin shadow", "presence casts shadows", "icy touch leaves a trace", "wail echoes through the shadows"
+    return "unclear", what, text
+
+
+def _evidence_reading(ep, n, m, entity):
+    """V11.23 (Requirement 19): mention m names only the ghost's shadow, silhouette or outline ("the ghost's long
+    shadow", "the silhouette of the ghost": SHADOW, no portraits and no anchor) or a trace of her ("the ghost's muddy
+    footprints", "a handprint of the ghost": NONE). -> None when m names the ghost herself, else
+    (level, reading, words, what). Nothing is guessed:
+    - 'verb': the possessive phrase cannot be read as her shadow or trace for certain (_possessive_evidence).
+    - 'unclear': a 'she' or 'her' in the frame may be her ("... as she steps inside", "She stands in the doorway",
+      "... behind Riya as she sits frozen"); only a protagonist's possessive 'her' in a sentence that does not name a
+      ghost is certainly somebody else (_somebody_else). The pronoun step applies to a female ghost only.
+    - 'other': nothing in the frame may show more of her.
+    ghost_sighting makes 'verb' and 'unclear' a BLOCK_FOR_REVIEW diagnostic when nothing else of her is visible
+    (_unclear_evidence); naming her ("the WO GALI ghost steps inside") or a REF line decides."""
+    prompt = _masked(ep.items[n])
+    a, b = _sentence_span(ep, n, m.start())
+    lead, tail = prompt[a:m.start()], prompt[m.end():b]
+    possessive = m[0][-2:] in ("'s", "’s") or tail[:2] in ("'s", "’s")
+    after = _possessive_evidence(tail) if possessive else None
+    before = None if after else GHOST_EVIDENCE_BEFORE_RE.search(lead[-50:])
+    if not (after or before) and possessive and re.match(r"(?:['’]s)?\s*[,)—–-]", tail):
+        before = GHOST_EVIDENCE_APPOSITIVE_RE.search(lead[-50:])    # "A long shadow, the ghost's, falls ..."
+    if before and before["what"].lower().startswith("trace") and possessive and TRACE_OF_HER_RE.match(tail):
+        before = None                    # "a faint trace of the ghost's face appears in the mirror": her face
+    if not (after or before):
+        return None
+    what = after[1] if after else " ".join(before["what"].lower().split())
+    level = "SHADOW" if SHADOW_WORDS_RE.fullmatch(what) else "NONE"
+    if after and after[0] == "unclear":
+        return level, "verb", " ".join((m[0] + tail[:GHOST_EVIDENCE_NEAR_RE.match(tail).end() + 40]).split())[:120], what
+    if entity is None or not (entity.approved or entity.kind == "FEMALE"):
+        return level, "other", "", what
+    who = re.match(r"\s*,?\s*(?:who|whose|whom)\b", tail) if before else None
+    if who:
+        return level, "unclear", " ".join(tail[who.start():].strip(" ,;:").split())[:120], what
+    if after:
+        phrase = FIGURE_IS_SHADOW_RE.match(tail) or GHOST_EVIDENCE_NEAR_RE.match(tail)
+        own = (m.start(), m.end() + phrase.end())                 # the evidence phrase itself (R7-01)
+    else:
+        own = (m.start() - len(lead[-50:]) + before.start(), m.end())
+    for pos, kind, words in _she_her_hits(ep, n, prompt, own):
+        if not _somebody_else(ep, n, entity, prompt, pos, kind):
+            return level, "unclear", words, what
+    loose = _loose_figure(ep, n, entity, prompt, own)
+    if loose:
+        return level, "unclear", loose, what
+    return level, "other", "", what
+
+
+def _loose_figure(ep, n, entity, prompt, own):
+    """Words in frame n (outside the evidence phrase own and policy lines) that may be the ghost herself after all: a
+    part of a body nobody owns at the head of a clause, or a woman or person whom the story does not name ("A woman
+    in a white sari stands behind Ravi"). -> those words, or ''."""
+    clean = _without_ghost(ep, n, entity)
+    for x in LOOSE_PART_RE.finditer(clean):
+        start = x.start("part")
+        if own[0] <= start < own[1] or _policy_sentence(ep, n, start):
+            continue
+        if re.search(r"['’]s\b|\b(?:his|her|their|its|my|your|our)\b", x["lead"], re.I):
+            continue                         # "Ravi's hand trembles", "his eyes widen"
+        known = {w.lower() for c in ep.characters.values() for w in c.key.split()}
+        if any(re.fullmatch(_NOT_A_MODIFIER, t, re.I) or t.lower() in known
+               for t in re.findall(r"[\w'’-]+", x["lead"])):
+            continue                         # "Ravi raises a hand": somebody's own hand, not a loose part
+        a, b = _sentence_span(ep, n, start)
+        return " ".join(prompt[x.start("lead") if x["lead"] else start:b].strip(" ,;:").split())[:120]
+    outside = clean[:own[0]] + " " * (own[1] - own[0]) + clean[own[1]:]
+    for x in SOMETHING_RE.finditer(outside):
+        if not _policy_sentence(ep, n, x.start()):
+            a, b = _sentence_span(ep, n, x.start())
+            return " ".join(prompt[x.start():b].strip(" ,;:").split())[:120]
+    _, _, anonymous = _others_in(ep, None, outside)
+    if anonymous:
+        hit = _FEMALE_IN_FRAME_RE.search(outside) or NEUTRAL_PERSON_RE.search(outside)
+        if hit is not None and not _policy_sentence(ep, n, hit.start()):
+            a, b = _sentence_span(ep, n, hit.start())
+            return " ".join(prompt[hit.start():b].strip(" ,;:").split())[:120]
+    return ""
+
+
+def _she_her_hits(ep, n, prompt, own):
+    """(start, 'she' | 'her', words) of every 'she' and every 'her' in frame n outside the evidence phrase own
+    (start, end) and outside policy lines (SHE_CLAUSE_RE, HER_WORD_RE)."""
+    out = []
+    read = set()
+    for h in SHE_CLAUSE_RE.finditer(prompt):
+        read.add(h.start())
+        if own[0] <= h.start() < own[1] or _policy_sentence(ep, n, h.start()):
+            continue
+        a, b = _sentence_span(ep, n, h.start())
+        gone = SHE_NOT_VISIBLE_RE.match(prompt[h.start():b])
+        if gone and not CONTRAST_AFTER_RE.search(prompt[h.start() + gone.end():b]) and not (
+                PRESENCE_RE.search(prompt[h.start() + gone.end():b]) or
+                re.search(rf"\b{_SHOWN_ACTION_ING}\b", prompt[h.start() + gone.end():b], re.I)):
+            continue                         # "she is not in the frame" (not "..., but stands behind", ", standing ...")
+        if re.fullmatch(rf"{_SOUND_VERB}(?:s|es|ed|ing)?", h["verb"].lower()) and SOUND_ONLY_AFTER_RE.match(
+                prompt[h.end():b]):
+            continue                         # "while she screams", "she screams somewhere in the house"
+        out.append((h.start(), "she", " ".join(prompt[h.start():b].strip(" ,;:").split())[:120]))
+    for h in SHE_WORD_RE.finditer(prompt):       # "She — pale and dripping — stands", "She… stands"
+        if h.start() in read or own[0] <= h.start() < own[1] or _policy_sentence(ep, n, h.start()):
+            continue
+        a, b = _sentence_span(ep, n, h.start())
+        out.append((h.start(), "she", " ".join(prompt[h.start():b].strip(" ,;:").split())[:120]))
+    for h in HER_WORD_RE.finditer(prompt):
+        if own[0] <= h.start() < own[1] or _policy_sentence(ep, n, h.start()):
+            continue
+        a, b = _sentence_span(ep, n, h.start())
+        out.append((h.start(), "her", " ".join(prompt[h.start():b].strip(" ,;:").split())[:120]))
+    return sorted(out)
+
+
+def _known_woman(ep, text):
+    """A woman of the story (a character described as a woman) or a female person word is named in text (not "girls'
+    hostel")."""
+    return any(c.pattern.search(text) for c in ep.characters.values()
+               if not c.ghost and any(FEMALE_PERSON_RE.search(d) for d in c.descs)) or \
+        bool(_FEMALE_IN_FRAME_RE.search(text))
+
+
+def _somebody_else(ep, n, entity, prompt, pos, kind):
+    """The 'her' at pos is certainly somebody else's: it is a possessive right after "in", "with" or "wearing" (her
+    clothes or things: "Riya, in her yellow kurta, sits on the bed") in a sentence that names no ghost and no 'she',
+    has no other 'her' used as an object and no "hers", no ghostly word, and names a known woman before it.
+    A 'she' is never resolved to somebody else here, and nothing is when nobody else in the frame can be 'she'."""
+    if kind != "her" or _pronoun_is_ghost(ep, n, entity):
+        return False
+    a, b = _sentence_span(ep, n, pos)
+    sentence = prompt[a:b]
+    if any(rx.search(sentence) for e in ep.ghosts for rx in e.res) or any(rx.search(sentence) for rx in entity.res):
+        return False                         # a sentence about a ghost (the evidence sentence included)
+    if re.search(r"\bshe(?:['’](?:s|ll|d))?\b", sentence, re.I):
+        return False
+    for x in re.finditer(r"\bhers?\b", sentence, re.I):
+        if x[0].lower() == "hers" or OBJECT_HER_AFTER_RE.match(sentence[x.end():]):
+            return False                     # "Riya cannot take her eyes off her", "as Riya sees her standing"
+    if not re.search(r"\b(?:in|with|wearing)\s+$", prompt[max(a, pos - 12):pos], re.I):
+        return False                         # "Riya stares at her twisted face", "Riya screams as her fingers close ..."
+    if (_GHOSTLY_ACTION_RE.search(sentence) or GHOSTLY_PART_RE.search(sentence) or GHOSTLY_PLACE_RE.search(sentence)):
+        return False
+    return _known_woman(ep, _without_ghost(ep, n, entity)[a:pos])
+
+
+def _who_else(ep, n, entity):
+    """Who else in frame n may be 'she' (for a diagnostic): the story's women or unlearned names in it, the female
+    protagonist the frame does not name, or another person."""
+    women, names, _ = _others_in(ep, n, _without_ghost(ep, n, entity))
+    people = [c.label for c in women] + names
+    return (" or ".join(people[:2]) if people else "the story's female protagonist" if _lead_woman_unnamed(ep, n) else
+            "another person in the frame")
+
+
+def _unclear_evidence(ep, n, entity, mentions):
+    """V11.23: the mentions name only her shadow or a trace of her and a 'she'/'her' in the frame may show her herself
+    or be somebody else ("The ghost's shadow falls across the bed while she watches the door in terror", "...'s
+    silhouette fills the doorway as she watches Ravi"): a diagnostic, or ''."""
+    for m in mentions:
+        reading = _evidence_reading(ep, n, m, entity)
+        if reading is not None and reading[1] == "verb":
+            return (f'unclear ghost visibility: IMG-{n:02d}: in "{reading[2]}" the word "{reading[3]}" may be a trace '
+                    f"or shadow of {entity.label} or what a part of it does (say whose part it is and what is visible)")
+        if reading is not None and reading[1] == "unclear":
+            other = "" if _pronoun_is_ghost(ep, n, entity) else f" or be about {_who_else(ep, n, entity)}"
+            return (f'unclear ghost visibility: IMG-{n:02d} names only the {reading[3]} of {entity.label}, but '
+                    f'"{reading[2]}" may show her herself{other}')
+    return ""
+
+
 def _mention_visibility(ep, n, m, res, entity=None):
     """(level, face hidden, face shown) for one mention, read from its own clause and the words just before it."""
     prompt = ep.items[n]
@@ -4210,6 +6091,11 @@ def _mention_visibility(ep, n, m, res, entity=None):
     own = _ghost_clauses(ep, prompt[m.start():b], res) or tail
     hidden_face = bool(GHOST_BACK_RE.search(own) or GHOST_BACK_RE.search(clause_lead[-120:]))
     possessive = m[0][-2:] in ("'s", "’s") or tail[:2] in ("'s", "’s")
+    # V11.23: only her shadow or silhouette (SHADOW) or a trace of her (no sighting); a 'she' or 'her' in the frame
+    # that may show her herself is a diagnostic in ghost_sighting (_unclear_evidence), never a sighting.
+    reading = _evidence_reading(ep, n, m, entity)
+    if reading is not None:
+        return reading[0], False, False
     face = bool(GHOST_FACE_BEFORE_RE.search(lead[-30:]) or (possessive and GHOST_FACE_AFTER_RE.match(tail)) or
                 re.match(r"\s+face\b", tail) or TURN_FACE_RE.match(tail))          # "a gaunt ghost face"
     # V11.22: a hidden part of a present ghost ("the ghost's face is not shown; she stands with her back to the
@@ -4293,20 +6179,24 @@ def ghost_sighting(ep, n, entity):
             if excluded:
                 said = _explicitly_visible(ep, n, mentions[i])
                 beside = "" if said else _placed_beside(ep, n, mentions[i])
-                if said or beside:
-                    conflicts.append((said, beside))
+                framed = "" if said or beside or not declared else _placed_in_frame(ep, n, mentions[i])
+                if said or beside or framed:
+                    conflicts.append((said, beside, framed))
                 continue
         keep.append(i)
     diagnostic = ""
     if conflicts:
         why = f'"{declared}"' if declared else "only somebody else (or nothing supernatural) is in the frame"
-        said, beside = conflicts[0]
+        said, beside, framed = conflicts[0]
         what = (f'also that it is visible ("{said}")' if said else
-                f'also places it right next to somebody in the image ("{beside}")')
+                f'also places it right next to somebody in the image ("{beside}")' if beside else
+                f'also places it in the picture ("{framed}")')
         diagnostic = (f"contradictory ghost visibility: IMG-{n:02d} says {entity.label} is not in the image ({why}) "
                       f"and {what}")
     elif any(found[i][0] not in ("REFLECTION", "SHADOW", "PARTIAL", "HIDDEN") for i in keep):
         diagnostic = _unsure_pronoun(ep, n, entity, shown=True)
+    if not diagnostic and all(level in ("NONE", "SHADOW", "HIDDEN") for level, _, _ in found):
+        diagnostic = _unclear_evidence(ep, n, entity, mentions)     # V11.23: "...'s shadow ... while she watches"
     if diagnostic or not keep:
         # Nothing is guessed: no ghost file and no anchor from an image whose ghost visibility is unclear.
         out = Sighting(entity)
@@ -4546,6 +6436,29 @@ def _placed_beside(ep, n, m):
     return ""
 
 
+# A placement in the picture itself: "in the center of the frame", "in the foreground", "fills the frame".
+FRAME_PLACE_RE = re.compile(
+    r"\b(?:in|into|at|across|within)\s+(?:the\s+)?(?:(?:very\s+|exact\s+)?(?:center|centre|middle|left|right|front|"
+    r"edge|corner|top|bottom)\s+of\s+the\s+)?(?:frame|shot|image|picture|foreground|composition)\b|"
+    r"\bfills?\s+the\s+(?:frame|shot|image)\b|\bin\s+(?:full|plain)\s+(?:view|sight)\b|\bon[- ]screen\b|"
+    r"\bcent(?:er|re)[- ]frame\b|\bfront\s+and\s+cent(?:er|re)\b", re.I)
+
+
+def _placed_in_frame(ep, n, m):
+    """V11.23 (Test E): after an explicit absence statement ("The ghost is absent."), another mention whose own clause
+    places her in the picture with a verb of presence ("The ghost stands in the center of the frame.") contradicts it:
+    its words, or ''. A place in the scene that is not visible ("stands in the far corner. No part of her is
+    visible.") is no contradiction; neither is a habit, a memory, an offstage place or an unseen placement."""
+    prompt = _masked(ep.items[n])
+    a, b = _sentence_span(ep, n, m.start())
+    clause = re.split(r";", prompt[m.end():b], maxsplit=1)[0]
+    if (PRESENCE_RE.search(clause) and FRAME_PLACE_RE.search(clause) and not UNSEEN_THERE_RE.search(clause) and
+            not NOT_NOW_RE.search(clause) and not OFFSTAGE_RE.search(clause) and
+            not GHOST_ABSENT_AFTER_RE.match(clause)):
+        return " ".join((prompt[m.start():m.end()] + clause).split())[:120]
+    return ""
+
+
 def _loud_attack(text):
     """An attack verb that is not negated and not qualified as silent in its own clause ('lunges silently')."""
     for m in ATTACK_RE.finditer(text):
@@ -4604,8 +6517,9 @@ RULE4_INSTRUCTION = ("Preserve the exact established episode ghost identity, reg
 EPISODE_GHOST_INSTRUCTION = ("Preserve the exact established appearance of this episode's ghost from its episode "
                              "reference. Follow the current scene's required expression, pose and action.")
 POSTER_ISOLATION = ("Use the attached reference poster exclusively for its approved composition, framing, lighting, "
-                    "scale contrast and visual hierarchy. Ignore its original movie titles, credits, release dates, "
-                    "studio logos, watermarks and unrelated typography.")
+                    "scale contrast and visual hierarchy. Never copy its faces, characters or costumes, and ignore its "
+                    "original movie titles, credits, release dates, studio logos, watermarks and unrelated "
+                    "typography.")
 POSTER_TEXT = "Render all text explicitly requested by the current WO GALI thumbnail prompt exactly as supplied."
 POSTER_NO_TEXT = "The current WO GALI thumbnail prompt asks for no text, so render none."
 THUMBNAIL_ONE_SHOT = ("THUMBNAIL ONE-SHOT: Render the complete finished thumbnail in this single image, including every "
@@ -4690,6 +6604,734 @@ def message(n, prompt, plan=None):
     return reference_prefix(plan, prompt) + prompt + " " + output_rule(len(plan.refs))
 
 
+# ── V11.23: writer intent (wg.intent/1) and the routing manifest (wg.routing/1) ───────────────────────────────────
+# The writer describes each image in structured form (who is visible and how, wardrobe, setting, props, evidence, the
+# continuity roles it needs and the traits it will show); Agent 2 derives the rule, the dependencies and the ordered
+# attachments itself. An approved manifest (its digest recorded in the state database, never trusted from the
+# editable file) is followed exactly: no prose is read to change its decisions, and nothing it names is replaced.
+INTENT_VERSION, MANIFEST_VERSION = "wg.intent/1", "wg.routing/1"
+MANIFEST_SUFFIX, INTENT_SUFFIX = ".routing.json", ".intent.json"
+STANDARD_IMAGES = 19
+ACTOR_KINDS = ("PROTAGONIST", "SUPPORT", "CANONICAL", "LOCAL_GHOST", "DOUBLE")
+VIEWS = ("DIRECT", "REFLECTION", "PARTIAL", "REAR", "DISTANT", "DISGUISED", "SILHOUETTE", "SHADOW", "HIDDEN", "VOICE",
+         "ABSENT", "MENTION", "NEGATED")
+PARTS = ("FACE", "BODY", "HAND", "WRIST", "FEET", "HAIR", "EYES", "CLOTHING")
+FACES, EXPRESSIONS, SIDES = ("CLEAR", "OBSCURED", "NONE"), ("QUIET", "ATTACK", "OTHER", "NONE"), ("LEFT", "RIGHT",
+                                                                                                     "BOTH", "NA")
+TRAITS = ("face", "body", "wardrobe", "expression", "partial", "hair", "layout", "prop", "style", "composition",
+          "disguise")
+RULES = ("1", "2", "3", "4", "3-E", "4-E", "5")
+SOURCES = ("PHASE", "POSTER", "EPISODE")
+HASH_PATTERN, IMG_PATTERN, EPISODE_PATTERN = r"^[0-9a-f]{64}$", r"^IMG-(0[1-9]|1[0-9])$", r"^[1-9][0-9]*$"
+PHASE_PATTERN = r"^P[0-9]{2,}$"
+ROLE_PATTERN = rf"^[A-Za-z][A-Za-z0-9_.-]*/(?:{'|'.join(TRAITS)})$"
+SLUG_PATTERN = r"^[^\\/:*?\"<>|\x00-\x1f]+$"
+# A canonical ghost is in the picture (Rule 3/4) in these views; a shadow, a voice, a mention or a hidden or absent
+# figure never is. A disguised figure gets only the guidance of its disguise, never the ghost portraits.
+SHOWN_VIEWS = ("DIRECT", "REFLECTION", "PARTIAL", "REAR", "DISTANT", "SILHOUETTE")
+NOT_SHOWN_VIEWS = ("SHADOW", "HIDDEN", "VOICE", "ABSENT", "MENTION", "NEGATED")
+PARTIAL_PARTS = ("HAND", "WRIST", "FEET", "HAIR")
+
+
+def _id_schema():
+    return {"type": "string", "pattern": "^" + ID_PATTERN + "$"}
+
+
+def _object(props, required=None):
+    return {"type": "object", "additionalProperties": False, "required": sorted(required or props),
+            "properties": props}
+
+
+def routing_schema(kind="manifest"):
+    """The JSON Schema (Draft 2020-12) of the routing manifest, or of the writer intent (kind='intent')."""
+    ID = _id_schema()
+    HASH = {"type": "string", "pattern": HASH_PATTERN}
+    ROLE = {"type": "string", "pattern": ROLE_PATTERN}
+    IMG = {"type": "string", "pattern": IMG_PATTERN}
+    size = _object({"w": {"type": "integer", "minimum": 1}, "h": {"type": "integer", "minimum": 1}})
+    geometry = _object({"ratios": {"type": "array", "items": size}, "sizes": {"type": "array", "items": size},
+                        "exact": {"type": "array", "items": size}, "forbid": {"type": "array", "items": size}})
+    entity = _object({
+        "entity": ID, "view": {"enum": list(VIEWS)},
+        "parts": {"type": "array", "uniqueItems": True, "items": {"enum": list(PARTS)}},
+        "face": {"enum": list(FACES)}, "expression": {"enum": list(EXPRESSIONS)},
+        "wardrobe": {"oneOf": [ID, {"type": "null"}]}, "side": {"enum": list(SIDES)}, "mirrored": {"type": "boolean"}})
+    attachment = _object({"slot": {"type": "integer", "minimum": 1}, "source": {"enum": list(SOURCES)}, "key": ID,
+                          "roles": {"type": "array", "minItems": 1, "uniqueItems": True, "items": ROLE},
+                          "sha256": {"oneOf": [HASH, {"type": "null"}]}})
+    image_props = {"img": IMG, "prompt_sha256": HASH, "rule": {"enum": list(RULES)},
+                   "entities": {"type": "array", "items": entity}, "setting": ID,
+                   "props": {"type": "array", "items": ID}, "evidence": {"type": "array", "items": ID},
+                   "required": {"type": "array", "items": ROLE}, "optional": {"type": "array", "items": ROLE},
+                   "offers": {"type": "array", "items": ROLE}, "depends": {"type": "array", "items": IMG},
+                   "ordered": {"type": "array", "items": attachment}, "geometry": geometry}
+    if kind == "intent":
+        for key in ("rule", "depends", "ordered"):
+            image_props.pop(key)
+    actor = _object({"id": ID, "kind": {"enum": list(ACTOR_KINDS)}, "identity": ID})
+    root = {"version": {"const": INTENT_VERSION if kind == "intent" else MANIFEST_VERSION},
+            "story_uid": ID, "artwork_uid": ID, "revision": {"type": "integer", "minimum": 1},
+            "episode": {"type": "string", "pattern": EPISODE_PATTERN},
+            "slug": {"type": "string", "minLength": 1, "pattern": SLUG_PATTERN},
+            "language": ID, "md_sha256": HASH, "metadata_sha256": HASH, "reservation": ID,
+            "catalog_revision": {"type": "integer", "minimum": 1}, "selection_sha256": HASH,
+            "phase": {"oneOf": [{"type": "string", "pattern": PHASE_PATTERN}, {"type": "null"}]},
+            "identity": {"oneOf": [ID, {"type": "null"}]}, "poster": ID,
+            "phase_mode": {"enum": ["OWNER", "AUTO", "NONE"]}, "poster_mode": {"enum": ["OWNER", "AUTO"]},
+            "forbidden_posters": {"type": "array", "items": ID}, "actors": {"type": "array", "items": actor},
+            "images": {"type": "array", "minItems": STANDARD_IMAGES, "maxItems": STANDARD_IMAGES,
+                       "items": _object(image_props)}}
+    if kind == "intent":
+        root.pop("metadata_sha256")
+    schema = _object(root)
+    schema.update({"$schema": "https://json-schema.org/draft/2020-12/schema",
+                   "$id": f"https://wo-gali.local/schema/{'intent' if kind == 'intent' else 'routing'}/1",
+                   "title": "WO GALI Agent 2 " + ("writer intent" if kind == "intent" else "routing manifest")})
+    return schema
+
+
+def schema_errors(value, schema, where="$"):
+    """A strict validator for the subset of JSON Schema 2020-12 that routing_schema() uses. No coercion: a boolean
+    is never an integer, a float is never an integer, unknown fields are errors."""
+    errors = []
+    if "const" in schema and value != schema["const"]:
+        return [f"{where}: must be {schema['const']!r}"]
+    if "enum" in schema:
+        return [] if value in schema["enum"] and type(value) is type(schema["enum"][0]) or value in schema["enum"] \
+            and not isinstance(value, bool) else [f"{where}: must be one of {schema['enum']}"]
+    if "oneOf" in schema:
+        ok = [s for s in schema["oneOf"] if not schema_errors(value, s, where)]
+        return [] if len(ok) == 1 else [f"{where}: must match exactly one of its allowed forms"]
+    kind = schema.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return [f"{where}: must be an object"]
+        props = schema.get("properties", {})
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{where}: missing field {key!r}")
+        if schema.get("additionalProperties") is False:
+            for key in value:
+                if key not in props:
+                    errors.append(f"{where}: unknown field {key!r}")
+        for key, sub in props.items():
+            if key in value:
+                errors += schema_errors(value[key], sub, f"{where}.{key}")
+        return errors
+    if kind == "array":
+        if not isinstance(value, list):
+            return [f"{where}: must be an array"]
+        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
+            errors.append(f"{where}: must have {schema.get('minItems')}..{schema.get('maxItems', 'n')} items")
+        if schema.get("uniqueItems") and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
+            errors.append(f"{where}: items must be unique")
+        for i, item in enumerate(value):
+            errors += schema_errors(item, schema.get("items", {}), f"{where}[{i}]")
+        return errors
+    if kind == "string":
+        if not isinstance(value, str):
+            return [f"{where}: must be a string"]
+        if len(value) < schema.get("minLength", 0):
+            errors.append(f"{where}: must not be empty")
+        pattern = schema.get("pattern")
+        if pattern and not re.search(pattern[:-1] + r"\Z" if pattern.endswith("$") else pattern, value):
+            errors.append(f"{where}: {value!r} does not match {schema['pattern']}")
+        return errors
+    if kind == "integer":
+        if not isinstance(value, int) or isinstance(value, bool):
+            return [f"{where}: must be an integer"]
+        if value < schema.get("minimum", value):
+            errors.append(f"{where}: must be at least {schema['minimum']}")
+        return errors
+    if kind == "boolean":
+        return [] if isinstance(value, bool) else [f"{where}: must be true or false"]
+    if kind == "null":
+        return [] if value is None else [f"{where}: must be null"]
+    return errors
+
+
+def prompt_sha256(prompt):
+    """The exact approved prompt payload Agent 2 sends verbatim (UTF-8 of the backtick content)."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def intent_template(path, raw, items, identity, handoff, geometries):
+    """A complete writer-intent skeleton for one story: every binding filled in, the scene intent left empty."""
+    images = []
+    for n in sorted(items):
+        g = geometries[n]
+        images.append({"img": f"IMG-{n:02d}", "prompt_sha256": prompt_sha256(items[n]), "entities": [],
+                       "setting": "SETTING_TBD", "props": [], "evidence": [], "required": [], "optional": [],
+                       "offers": [], "geometry": geometry_record(g)})
+    return {"version": INTENT_VERSION, "story_uid": identity.story_uid, "artwork_uid": identity.artwork_uid,
+            "revision": identity.revision, "episode": str(identity.episode or 1), "slug": identity.slug,
+            "language": identity.language, "md_sha256": hashlib.sha256(raw).hexdigest(),
+            "reservation": handoff["reservation_id"], "catalog_revision": handoff["registry_revision"],
+            "selection_sha256": handoff["selection_sha256"], "phase": handoff["selected_phase"],
+            "identity": handoff["selected_identity"], "poster": handoff["selected_thumbnail_design"],
+            "phase_mode": handoff["phase_mode"], "poster_mode": handoff["design_mode"],
+            "forbidden_posters": list(handoff["excluded_designs"]), "actors": [], "images": images}
+
+
+def geometry_record(g):
+    """The intent/manifest form of a prompt's output geometry: allowed ratios, approved sizes, mandatory exact sizes
+    and prohibited sizes."""
+    return {"ratios": [{"w": w, "h": h} for w, h in g.ratios], "sizes": [{"w": w, "h": h} for w, h in g.sizes],
+            "exact": [{"w": w, "h": h} for w, h in g.exact], "forbid": [{"w": w, "h": h} for w, h in g.prohibited]}
+
+
+class ManifestError(ValueError):
+    """The writer intent or the routing manifest is invalid, stale, unbound or unsupported. Never a silent fallback."""
+
+
+# Episode reference priority (Rule 3 slots 4+, Rules 2, 4 and 5 after their leading roles): protagonist identity,
+# supporting or local identity, the episode ghost's wardrobe and visible traits, props, environment, style.
+_ROLE_RANK = {("PROTAGONIST", "face"): 0, ("PROTAGONIST", "wardrobe"): 1, ("PROTAGONIST", "body"): 1,
+              ("PROTAGONIST", "hair"): 1, ("SUPPORT", "face"): 2, ("SUPPORT", "wardrobe"): 3, ("SUPPORT", "body"): 3,
+              ("DOUBLE", "face"): 2, ("LOCAL_GHOST", "face"): 2, ("LOCAL_GHOST", "body"): 3,
+              ("LOCAL_GHOST", "wardrobe"): 3, ("LOCAL_GHOST", "partial"): 3, ("CANONICAL", "wardrobe"): 4,
+              ("CANONICAL", "body"): 4, ("CANONICAL", "partial"): 4, ("CANONICAL", "hair"): 4,
+              ("CANONICAL", "disguise"): 4}
+_GHOST_FIRST_RANK = {"face": 0, "body": 1, "wardrobe": 2, "partial": 3, "hair": 3, "expression": 4}
+
+
+def _role_parts(role):
+    subject, _, trait = role.partition("/")
+    return subject, trait
+
+
+class _Derivation:
+    """Deterministic derivation of rule, dependencies and ordered attachments from a validated writer intent."""
+
+    def __init__(self, intent, registry, capacity, design_key_ok=True):
+        self.intent, self.registry, self.capacity = intent, registry, capacity
+        self.actors = {a["id"]: a for a in intent["actors"]}
+        self.rows = {int(r["img"][4:]): r for r in intent["images"]}
+        self.errors: List[str] = []
+        self.blocks: Dict[int, List[str]] = collections.defaultdict(list)
+        self.canonical = [a for a in intent["actors"] if a["kind"] == "CANONICAL"]
+
+    # entities of one image
+    def entity(self, n, actor_id):
+        return next((e for e in self.rows[n]["entities"] if e["entity"] == actor_id), None)
+
+    def eligible_offer(self, n, role):
+        """Whether image n can legitimately offer role (Requirement 17: never a face from feet, hands, wrists,
+        silhouettes, shadows, rear views, concealed faces, distant figures or unverified reflections)."""
+        subject, trait = _role_parts(role)
+        row = self.rows[n]
+        if trait == "layout":
+            return row["setting"] == subject
+        if trait == "prop":
+            return subject in row["props"]
+        if trait == "style":
+            return True
+        if trait == "composition":
+            return False                                     # only the poster offers a composition
+        e = self.entity(n, subject)
+        if e is None or e["view"] in NOT_SHOWN_VIEWS:
+            return False
+        parts = set(e["parts"])
+        if trait == "face":
+            return e["view"] == "DIRECT" and e["face"] == "CLEAR" and "FACE" in parts and not e["mirrored"]
+        if trait == "expression":
+            return e["view"] == "DIRECT" and e["face"] == "CLEAR" and e["expression"] == "ATTACK"
+        if trait == "body":
+            return "BODY" in parts and e["view"] in ("DIRECT", "REAR", "PARTIAL", "SILHOUETTE")
+        if trait == "wardrobe":
+            return "CLOTHING" in parts and e["wardrobe"] is not None and e["view"] in ("DIRECT", "REAR", "PARTIAL")
+        if trait == "partial":
+            return bool(parts & set(PARTIAL_PARTS)) and e["view"] in ("DIRECT", "PARTIAL", "REAR")
+        if trait == "hair":
+            return "HAIR" in parts and e["view"] in ("DIRECT", "PARTIAL", "REAR", "SILHOUETTE")
+        if trait == "disguise":
+            return e["view"] == "DISGUISED"
+        return False
+
+    def validate(self):
+        """Semantic checks of the intent itself (rows, actors, roles, visibility). Returns the list of errors."""
+        intent, errors = self.intent, self.errors
+        imgs = [r["img"] for r in intent["images"]]
+        if imgs != [f"IMG-{n:02d}" for n in range(1, STANDARD_IMAGES + 1)]:
+            errors.append("images must be exactly IMG-01 to IMG-19 in numerical order (standard production structure)")
+        ids = [a["id"] for a in intent["actors"]]
+        if len(set(ids)) != len(ids):
+            errors.append("actors: duplicate actor id")
+        identities = collections.defaultdict(set)
+        for a in intent["actors"]:
+            identities[a["identity"]].add(a["kind"])
+        for ident, kinds in identities.items():
+            if len(kinds) > 1:
+                errors.append(f"actors: identity {ident} is used for different kinds {sorted(kinds)}; one identity is "
+                              "one kind (a human double, a disguised entity and the ghost stay separate)")
+        if len(self.canonical) > 1:
+            errors.append("actors: more than one CANONICAL ghost; an episode has one canonical ghost identity")
+        if self.canonical:
+            if intent["phase"] is None:
+                errors.append("actors: a CANONICAL ghost is declared but no ghost phase is reserved")
+            elif self.canonical[0]["identity"] != intent["identity"]:
+                errors.append(f"actors: the CANONICAL ghost's identity {self.canonical[0]['identity']} is not the "
+                              f"reserved identity {intent['identity']}")
+        settings = {r["setting"] for r in intent["images"]}
+        for r in intent["images"]:
+            n = int(r["img"][4:])
+            seen = set()
+            for e in r["entities"]:
+                if e["entity"] not in self.actors:
+                    errors.append(f"{r['img']}: unknown actor {e['entity']!r}")
+                    continue
+                if e["entity"] in seen:
+                    errors.append(f"{r['img']}: actor {e['entity']} is listed twice")
+                seen.add(e["entity"])
+                errors += [f"{r['img']} {e['entity']}: {why}" for why in _visibility_conflicts(e)]
+            for field in ("required", "optional", "offers"):
+                for role in r[field]:
+                    subject, trait = _role_parts(role)
+                    if trait in ("layout",) and subject not in settings:
+                        errors.append(f"{r['img']} {field}: {role} names no setting of this story")
+                    elif trait == "prop" and not any(subject in x["props"] for x in intent["images"]):
+                        errors.append(f"{r['img']} {field}: {role} names no prop of this story")
+                    elif trait not in ("layout", "prop", "style", "composition") and subject not in self.actors:
+                        errors.append(f"{r['img']} {field}: {role} names an unknown actor")
+                    elif trait == "composition" and field != "required":
+                        errors.append(f"{r['img']} {field}: only the final thumbnail requires a composition")
+            for role in r["offers"]:
+                if not self.eligible_offer(n, role):
+                    errors.append(f"{r['img']} offers {role}, which this image does not establish (view, face, parts or "
+                                  "wardrobe do not support it)")
+            if set(r["required"]) & set(r["optional"]):
+                errors.append(f"{r['img']}: a role is both required and optional")
+        if intent["images"] and intent["images"][0]["required"]:
+            errors.append("IMG-01 requires " + ", ".join(intent["images"][0]["required"]) + ", but Rule 1 generates "
+                          "IMG-01 with zero references: remove the requirement or move it to a later image")
+        return errors
+
+    def implied(self, n, established):
+        """Identity roles image n needs from what it shows: a face, an attack expression, a body; a wardrobe or a
+        partial trait only once an earlier image established it."""
+        roles = []
+        for e in self.rows[n]["entities"]:
+            actor = self.actors.get(e["entity"])
+            if actor is None or e["view"] in NOT_SHOWN_VIEWS:
+                continue
+            subject, parts = e["entity"], set(e["parts"])
+            if actor["kind"] == "CANONICAL" and e["view"] == "DISGUISED":
+                if established.get(f"{subject}/disguise"):
+                    roles.append(f"{subject}/disguise")
+                continue
+            if e["face"] == "CLEAR" and "FACE" in parts and e["view"] in ("DIRECT", "REFLECTION"):
+                if actor["kind"] == "CANONICAL" or established.get(f"{subject}/face"):
+                    roles.append(f"{subject}/face")
+            if e["expression"] == "ATTACK" and e["face"] == "CLEAR" and actor["kind"] == "CANONICAL":
+                roles.append(f"{subject}/expression")
+            if "BODY" in parts and e["view"] != "DISTANT":
+                if actor["kind"] == "CANONICAL" or established.get(f"{subject}/body"):
+                    roles.append(f"{subject}/body")
+            if "CLOTHING" in parts and e["wardrobe"] and established.get(f"{subject}/wardrobe", {}).get(e["wardrobe"]):
+                roles.append(f"{subject}/wardrobe")
+            # A partial trait (feet, wrist, hand, hair) is continuity only for a frame that shows her partially; a
+            # direct or rear view is covered by her face, body and wardrobe roles.
+            if e["view"] == "PARTIAL" and parts & set(PARTIAL_PARTS) and established.get(f"{subject}/partial"):
+                roles.append(f"{subject}/partial")
+        return list(dict.fromkeys(roles))
+
+    def run(self, md_items):
+        """-> {n: image row with rule, depends and ordered} (and self.blocks for capacity or coverage problems)."""
+        out = {}
+        canon = self.canonical[0]["id"] if self.canonical else None
+        established: Dict[str, object] = {}                   # role -> image (wardrobe: {wardrobe id: image})
+        offers_by_img: Dict[int, List[str]] = {}
+        face_anchor = None
+        shown_before = False
+        local_shown = set()
+        phase = self.intent["phase"]
+        for n in sorted(self.rows):
+            row = self.rows[n]
+            thumb = n == STANDARD_IMAGES
+            need = list(dict.fromkeys(self.implied(n, established) + row["required"]))
+            ghost_row = self.entity(n, canon) if canon else None
+            shown = ghost_row is not None and ghost_row["view"] in SHOWN_VIEWS
+            # A clear face seen directly or in a mirror repeats Rule 3 while no trusted face anchor exists (a mirrored
+            # face is still never offered as an anchor).
+            clear_face = shown and ghost_row["view"] in ("DIRECT", "REFLECTION") and ghost_row["face"] == "CLEAR"
+            local = [e for e in row["entities"] if self.actors.get(e["entity"], {}).get("kind") == "LOCAL_GHOST" and
+                     e["view"] in SHOWN_VIEWS]
+            phase_slots, rule = [], "2"
+            if n == 1:
+                rule = "1"
+                need = []
+            elif thumb:
+                rule = "5"
+            elif shown and (not shown_before or (clear_face and face_anchor is None)):
+                rule = "3"
+                phase_slots = [("G01", [f"{canon}/face"]), ("G02", [f"{canon}/expression"]),
+                               ("G03", [f"{canon}/body", f"{canon}/hair"])]
+            elif shown:
+                rule = "4"
+            elif local:
+                rule = "4-E" if any(e["entity"] in local_shown for e in local) else "3-E"
+            elif ghost_row is not None and ghost_row["view"] == "DISGUISED":
+                rule = "2"
+            covered_by_phase = {r for _, roles in phase_slots for r in roles}
+            remaining = [r for r in need if r not in covered_by_phase]
+            fixed = []                                          # PHASE and POSTER attachments that are not episode refs
+            if thumb:
+                design = self.intent["poster"]
+                fixed.append(("POSTER", f"DESIGN.{design}",
+                              [r for r in need if _role_parts(r)[1] == "composition"] or ["thumbnail/composition"]))
+                remaining = [r for r in remaining if _role_parts(r)[1] != "composition"]
+            if rule == "4" and canon:
+                # the selected phase's G02 for a genuine attack expression without an episode expression anchor, G03 for
+                # a body no episode image established yet
+                if f"{canon}/expression" in remaining and not established.get(f"{canon}/expression"):
+                    fixed.append(("PHASE", f"{phase}.G02", [f"{canon}/expression"]))
+                    remaining.remove(f"{canon}/expression")
+                if f"{canon}/body" in remaining and not established.get(f"{canon}/body"):
+                    fixed.append(("PHASE", f"{phase}.G03", [f"{canon}/body"]))
+                    remaining.remove(f"{canon}/body")
+                if f"{canon}/face" in remaining and face_anchor is None:
+                    self.blocks[n].append(f"{canon}/face is required but no earlier image established her face")
+            if rule in ("2", "3-E", "4-E") and canon:
+                bad = [r for r in remaining if _role_parts(r)[0] == canon and _role_parts(r)[1] not in ("disguise",)]
+                if bad:
+                    self.blocks[n].append(f"a frame without a visible canonical ghost requires {', '.join(bad)}; "
+                                          "ghost portraits are never attached to it")
+                    remaining = [r for r in remaining if r not in bad]
+            candidates = []
+            for m in sorted(offers_by_img):
+                roles = [r for r in offers_by_img[m] if r in remaining or r in row["optional"]]
+                if roles:
+                    candidates.append((m, roles))
+            slots_left = self.capacity - len(phase_slots) - len(fixed)
+            chosen, missing = _min_cover(remaining, candidates, slots_left, n)
+            if missing is not None:
+                total = len(phase_slots) + len(fixed) + (missing["required"] or 0)
+                why = ("STATUS: BLOCK_FOR_REVIEW / ERROR_CODE: CAPACITY_EXCEEDED / REQUIRED_REFERENCES: "
+                       f"{total} / VERIFIED_CAPACITY: {self.capacity} / MISSING_ROLES: "
+                       f"{', '.join(remaining) or 'none'} / ELIGIBLE_CANDIDATES: "
+                       f"{', '.join(f'IMG-{m:02d}' for m, _ in candidates) or 'none'} / REMEDY: {CAPACITY_REMEDY}"
+                       if missing["capacity"] else
+                       "STATUS: BLOCK_FOR_REVIEW / ERROR_CODE: MISSING_EVIDENCE / no earlier image of this episode "
+                       "offers " + ", ".join(missing["roles"]))
+                self.blocks[n].append(why)
+            # optional roles: only with spare capacity, best rank first, never at the cost of a required role
+            spare = slots_left - len(chosen)
+            if spare > 0 and row["optional"]:
+                have = {r for m in chosen for r in offers_by_img[m]}
+                for role in sorted((r for r in row["optional"] if r not in have and r not in covered_by_phase),
+                                   key=lambda r: (self.rank(r), r)):
+                    if spare <= 0:
+                        break
+                    for m in sorted(offers_by_img, reverse=True):
+                        if m not in chosen and role in offers_by_img[m]:
+                            chosen.append(m)
+                            have |= set(offers_by_img[m])
+                            spare -= 1
+                            break
+            episode_refs = []
+            for m in chosen:
+                roles = [r for r in offers_by_img[m] if r in need or r in row["optional"]]
+                episode_refs.append(("EPISODE", f"IMG-{m:02d}", roles))
+            ordered = self.order(rule, phase_slots, fixed, episode_refs, phase)
+            row = dict(row, rule=rule, depends=sorted({k for s, k, _ in episode_refs}), ordered=ordered)
+            out[n] = row
+            # what this image establishes for later images (IMG-01 included: Rule 1 generates it without references,
+            # it may still guide later frames; a thumbnail never does)
+            offers_by_img[n] = [] if thumb else list(self.rows[n]["offers"])
+            for role in self.rows[n]["offers"]:
+                if thumb:
+                    continue
+                subject, trait = _role_parts(role)
+                if trait == "wardrobe":
+                    e = self.entity(n, subject)
+                    established.setdefault(role, {}).setdefault(e["wardrobe"] if e else None, n)
+                else:
+                    established.setdefault(role, n)
+                if canon and role == f"{canon}/face":
+                    face_anchor = face_anchor or n
+            if shown:
+                shown_before = True
+            local_shown |= {e["entity"] for e in local}
+        return out
+
+    def rank(self, role):
+        subject, trait = _role_parts(role)
+        kind = self.actors.get(subject, {}).get("kind")
+        if trait == "prop":
+            return 5
+        if trait == "layout":
+            return 6
+        if trait == "style":
+            return 7
+        return _ROLE_RANK.get((kind, trait), 3 if kind else 6)
+
+    def order(self, rule, phase_slots, fixed, episode_refs, phase):
+        """Final slot order: Rule 3 G01, G02, G03 then episode references by priority; Rule 4 the episode ghost's
+        traits first (face, body, wardrobe, partial, expression), then the others; Rule 5 the poster, the episode
+        ghost identity, its wardrobe, the protagonist, supporting identities."""
+        canon = self.canonical[0]["id"] if self.canonical else None
+
+        def key(item):
+            source, ref, roles = item
+            best = min((self.rank(r) for r in roles), default=9)
+            ghost = min((_GHOST_FIRST_RANK.get(_role_parts(r)[1], 9) for r in roles if _role_parts(r)[0] == canon),
+                        default=None)
+            img = int(ref[4:]) if source == "EPISODE" else 0
+            if rule in ("4", "5") and ghost is not None:
+                return (0, ghost, best, img)
+            return (1, best, 0, img)
+        rows = []
+        if rule == "5":
+            rows += [x for x in fixed if x[0] == "POSTER"]
+            rest = sorted([x for x in fixed if x[0] != "POSTER"] + episode_refs, key=key)
+        elif rule == "3":
+            rows += [("PHASE", f"{phase}.{view}", roles) for view, roles in phase_slots]
+            rest = sorted(episode_refs, key=key)
+        else:
+            rest = sorted(episode_refs + fixed, key=key)
+        rows += rest
+        return [{"slot": i, "source": s, "key": k, "roles": list(dict.fromkeys(r)), "sha256": None}
+                for i, (s, k, r) in enumerate(rows, 1)]
+
+
+def _visibility_conflicts(e):
+    """Contradictions inside one visible-entity row (Requirement 29: conflicting visibility is rejected)."""
+    out, parts = [], set(e["parts"])
+    if e["view"] in NOT_SHOWN_VIEWS and (parts or e["face"] != "NONE" or e["expression"] != "NONE"):
+        out.append(f"view {e['view']} shows nothing, but parts/face/expression are given")
+    if e["face"] == "CLEAR" and "FACE" not in parts:
+        out.append("face CLEAR needs FACE in parts")
+    if "FACE" in parts and e["face"] == "NONE":
+        out.append("FACE in parts needs face CLEAR or OBSCURED")
+    if e["view"] == "REAR" and e["face"] == "CLEAR":
+        out.append("a rear view cannot show the face clearly")
+    if e["expression"] in ("ATTACK", "QUIET") and e["face"] == "NONE":
+        out.append(f"expression {e['expression']} needs a visible face")
+    if e["wardrobe"] is not None and "CLOTHING" not in parts:
+        out.append("a wardrobe needs CLOTHING in parts")
+    if e["view"] == "REFLECTION" and not e["mirrored"]:
+        out.append("a REFLECTION row must set mirrored=true (anatomical left and right are swapped)")
+    if e["mirrored"] and e["view"] not in ("REFLECTION",):
+        out.append("mirrored=true is only valid for a REFLECTION")
+    return out
+
+
+def _min_cover(required, candidates, capacity, n):
+    """Deterministic minimum-cardinality complete cover of the required roles by earlier images (exact search, not
+    greedy). Ties: more roles per attachment, then the nearest images, then the lowest IMG numbers.
+    -> (chosen images, None) or ([], problem)."""
+    req = list(dict.fromkeys(required))
+    if not req:
+        return [], None
+    useful = [(m, set(r) & set(req)) for m, r in candidates if set(r) & set(req)]
+    coverable = set().union(*(r for _, r in useful)) if useful else set()
+    uncovered = [r for r in req if r not in coverable]
+    if uncovered:
+        return [], {"roles": uncovered, "required": None, "capacity": False}
+    for k in range(1, len(useful) + 1):
+        best = None
+        for combo in itertools.combinations(useful, k):
+            if set().union(*(r for _, r in combo)) >= set(req):
+                score = (-sum(len(r) for _, r in combo), -sum(m for m, _ in combo), [m for m, _ in combo])
+                if best is None or score < best[0]:
+                    best = (score, [m for m, _ in combo])
+        if best is not None:
+            if k > capacity:
+                return [], {"roles": [], "required": k, "capacity": True}
+            return sorted(best[1]), None
+    return [], {"roles": req, "required": None, "capacity": False}
+
+
+def build_manifest(intent_raw, md_raw, items, handoff, library, statuses, capacity, prompt_geometries):
+    """Validate a writer intent against its story, its reservation and the registry, and derive the manifest.
+    -> (manifest dict, {n: [blocking reasons]}). Raises ManifestError for anything that cannot be bound."""
+    intent = strict_json_loads(intent_raw, "writer intent") if isinstance(intent_raw, (str, bytes)) else intent_raw
+    errors = schema_errors(intent, routing_schema("intent"))
+    if errors:
+        raise ManifestError("writer intent does not match wg.intent/1:\n  " + "\n  ".join(errors[:40]))
+    md_sha = hashlib.sha256(md_raw).hexdigest()
+    problems = []
+    if intent["md_sha256"] != md_sha:
+        problems.append(f"md_sha256 {intent['md_sha256']} is not the SHA-256 of the story file ({md_sha}): the intent "
+                        "is stale")
+    if sorted(items) != list(range(1, STANDARD_IMAGES + 1)):
+        problems.append(f"the story has images {sorted(items)}; the manifest workflow needs exactly IMG-01..IMG-19")
+    for r in intent["images"]:
+        n = int(r["img"][4:])
+        if n in items and r["prompt_sha256"] != prompt_sha256(items[n]):
+            problems.append(f"{r['img']}: prompt_sha256 does not match the approved prompt in the story file")
+    expect = {"story_uid": handoff["story_uid"], "artwork_uid": handoff["artwork_uid"],
+              "reservation": handoff["reservation_id"], "catalog_revision": handoff["registry_revision"],
+              "selection_sha256": handoff["selection_sha256"], "phase": handoff["selected_phase"],
+              "identity": handoff["selected_identity"], "poster": handoff["selected_thumbnail_design"],
+              "phase_mode": handoff["phase_mode"], "poster_mode": handoff["design_mode"],
+              "forbidden_posters": list(handoff["excluded_designs"])}
+    for key, value in expect.items():
+        if intent[key] != value:
+            problems.append(f"{key} {intent[key]!r} does not match the reservation ({value!r})")
+    if intent["poster"] in intent["forbidden_posters"]:
+        problems.append(f"poster {intent['poster']} is forbidden by the same intent")
+    if intent["phase"] is not None and intent["phase"] not in library.registry.phases:
+        problems.append(f"phase {intent['phase']} is not registered")
+    if intent["poster"] not in library.registry.designs:
+        problems.append(f"poster {intent['poster']} is not a registered design")
+    for r in intent["images"]:
+        n = int(r["img"][4:])
+        g = prompt_geometries.get(n)
+        if g is not None:
+            want = geometry_record(g)
+            for key in ("ratios", "sizes", "exact", "forbid"):
+                got = sorted((x["w"], x["h"]) for x in r["geometry"][key])
+                if got != sorted((x["w"], x["h"]) for x in want[key]):
+                    problems.append(f"{r['img']}: geometry {key} {got} differs from the prompt's output geometry "
+                                    f"{sorted((x['w'], x['h']) for x in want[key])}")
+    for key, value in (("episode", handoff.get("episode_number")), ("language", handoff.get("language")),
+                       ("revision", handoff.get("story_revision")), ("slug", handoff.get("slug"))):
+        if value not in (None, "") and intent[key] != value:
+            problems.append(f"{key} {intent[key]!r} is not the story's {value!r}")
+    d = _Derivation(intent, library.registry, capacity)
+    problems += d.validate()
+    if problems:
+        raise ManifestError("writer intent cannot be bound:\n  " + "\n  ".join(problems[:60]))
+    rows = d.run(items)
+    for n, row in rows.items():
+        for ref in row["ordered"]:
+            if ref["source"] in ("PHASE", "POSTER"):
+                s = statuses.get(ref["key"])
+                if s is None or not s.ok:
+                    d.blocks[n].append(f"{ref['key']} is not verified: {s.reason if s else 'not registered'}")
+                else:
+                    ref["sha256"] = s.sha256
+    manifest = {"version": MANIFEST_VERSION, **{k: intent[k] for k in intent if k not in ("version", "images")},
+                "metadata_sha256": canonical_sha256(intent),
+                "images": [rows[n] for n in sorted(rows)]}
+    order = ["version", "story_uid", "artwork_uid", "revision", "episode", "slug", "language", "md_sha256",
+             "metadata_sha256", "reservation", "catalog_revision", "selection_sha256", "phase", "identity", "poster",
+             "phase_mode", "poster_mode", "forbidden_posters", "actors", "images"]
+    manifest = {k: manifest[k] for k in order}
+    errors = schema_errors(manifest, routing_schema("manifest"))
+    if errors:
+        raise ManifestError("derived manifest does not match wg.routing/1 (internal error):\n  " + "\n  ".join(errors))
+    return manifest, {n: why for n, why in d.blocks.items() if why}
+
+
+def check_manifest(manifest_raw, intent_raw, md_raw, items, handoff, library, statuses, capacity, prompt_geometries,
+                   approved_sha):
+    """Load an existing manifest strictly: schema, approval digest from trusted state, and equality with Agent 2's own
+    derivation from the bound intent (a manifest never authorizes its own content). -> (manifest, blocks)."""
+    manifest = strict_json_loads(manifest_raw, "routing manifest")
+    errors = schema_errors(manifest, routing_schema("manifest"))
+    if errors:
+        raise ManifestError("routing manifest does not match wg.routing/1:\n  " + "\n  ".join(errors[:40]))
+    digest = hashlib.sha256(manifest_raw if isinstance(manifest_raw, bytes) else manifest_raw.encode()).hexdigest()
+    if approved_sha is None:
+        raise ManifestError("the routing manifest has no approval in the agent state; approve it with "
+                            "--approve-manifest after reviewing the dry run")
+    if digest != approved_sha:
+        raise ManifestError(f"the routing manifest was changed after approval (sha256 {digest}, approved "
+                            f"{approved_sha}); rebuild and approve it again")
+    rebuilt, blocks = build_manifest(intent_raw, md_raw, items, handoff, library, statuses, capacity,
+                                     prompt_geometries)
+    if canonical_json(rebuilt) != canonical_json(manifest):
+        raise ManifestError("the approved manifest no longer matches the bound intent, story, reservation or "
+                            "registry (stale); rebuild and approve it again")
+    for row in manifest["images"]:
+        n = int(row["img"][4:])
+        slots = [r["slot"] for r in row["ordered"]]
+        if slots != list(range(1, len(slots) + 1)):
+            blocks.setdefault(n, []).append("attachment slots are not contiguous from 1")
+        deps = sorted(r["key"] for r in row["ordered"] if r["source"] == "EPISODE")
+        if sorted(row["depends"]) != deps:
+            blocks.setdefault(n, []).append("depends does not match the episode attachments")
+        if any(int(k[4:]) >= n for k in deps):
+            blocks.setdefault(n, []).append("a dependency is not an earlier image")
+    return manifest, blocks
+
+
+ROLE_WORDING = {
+    "face": "the established facial identity of {who}", "body": "the body proportions and silhouette of {who}",
+    "wardrobe": "the established wardrobe, garment colors and styling of {who}",
+    "expression": "the required attack expression of {who} (teeth and facial tension only)",
+    "partial": "the established partly visible traits of {who} (only the parts this scene shows)",
+    "hair": "the hair of {who}", "layout": "the established environment and spatial continuity of {who}",
+    "prop": "the established appearance of the prop {who}", "style": "the episode's art style only",
+    "composition": "thumbnail composition, framing, lighting, scale contrast and visual hierarchy only",
+    "disguise": "the approved disguised appearance of {who} (never the ghost portraits)"}
+
+
+def manifest_plans(manifest, blocks, items, ep):
+    """RefPlans that follow an approved manifest exactly (origin MANIFEST)."""
+    actors = {a["id"]: a for a in manifest["actors"]}
+    canon = next((a["id"] for a in manifest["actors"] if a["kind"] == "CANONICAL"), None)
+    plans = {}
+    rule_names = {"1": "RULE 1", "2": "RULE 2", "3": "RULE 3", "4": "RULE 4", "3-E": "RULE 3-E", "4-E": "RULE 4-E",
+                  "5": "RULE 5"}
+    first_ghost = next((int(r["img"][4:]) for r in manifest["images"] if r["rule"] == "3"), None)
+    for row in manifest["images"]:
+        n = int(row["img"][4:])
+        plan = RefPlan(n, row["rule"] == "5")
+        plan.origin = "MANIFEST"
+        plan.rule = rule_names[row["rule"]]
+        plan.category = {"1": "BASE", "2": "NORMAL", "3": "GHOST ESTABLISH", "4": "GHOST", "3-E": "EPISODE GHOST (FIRST)",
+                         "4-E": "EPISODE GHOST", "5": "THUMBNAIL"}[row["rule"]]
+        plan.is_first_ghost = n == first_ghost
+        plan.has_visible_ghost = any(e["entity"] == canon and e["view"] in SHOWN_VIEWS for e in row["entities"])
+        plan.furious = any(e["entity"] == canon and e["expression"] == "ATTACK" for e in row["entities"])
+        plan.text_mode = text_mode(items[n]) if plan.thumbnail else "N/A"
+        plan.manifest_row = row
+        canon_entity = next((e for e in row["entities"] if e["entity"] == canon), None)
+        for ref in row["ordered"]:
+            if ref["source"] == "PHASE":
+                key = VIEW_KEY[ref["key"].split(".")[1]]
+                r = PlanRef(None, key)
+            elif ref["source"] == "POSTER":
+                r = PlanRef(None, LEGACY_DESIGN_KEYS.get(manifest["poster"], f"poster_design_{manifest['poster']}"))
+            else:
+                r = PlanRef(int(ref["key"][4:]), "")
+            for role in ref["roles"]:
+                subject, trait = _role_parts(role)
+                who = (actors[subject]["identity"] if subject in actors else subject).replace("_", " ")
+                if ref["source"] == "PHASE":
+                    view = ref["key"].split(".")[1]
+                    use = {"G01": _g01_use(None), "G02": _g02_use(None, plan.furious), "G03": G03_USE}[view]
+                    use = f"{use} (selected phase {manifest['phase']}, identity {manifest['identity']})"
+                    if view == "G01" and not any(e["entity"] == canon and e["face"] == "CLEAR" for e in row["entities"]):
+                        use += "; her face stays exactly as hidden or distant as the prompt describes"
+                    if view == "G01" and any(e["entity"] == canon and e["mirrored"] for e in row["entities"]):
+                        use += MIRROR_CLAUSE
+                    if view == "G01":
+                        use += _side_clause(canon_entity)
+                    r.add({"G01": "SILENT GHOST FACE", "G02": "ATTACK EXPRESSION" if plan.furious else
+                           "FURIOUS GHOST FACE", "G03": "GHOST FULL BODY"}[view], use, f"manifest {role}")
+                elif ref["source"] == "POSTER":
+                    r.add(f"THUMBNAIL COMPOSITION (DESIGN {manifest['poster']})", POSTER_USE, f"manifest {role}")
+                else:
+                    label = ("EPISODE GHOST" if subject == canon else
+                             "MAIN CHARACTER" if actors.get(subject, {}).get("kind") == "PROTAGONIST" else
+                             "SUPPORTING CHARACTER" if subject in actors else "ENVIRONMENT" if trait == "layout"
+                             else "CONTINUITY")
+                    use = ROLE_WORDING[trait].format(who=who)
+                    if subject == canon and trait == "face" and canon_entity is not None:
+                        # F-24: the episode face anchor keeps her anatomical sides in this frame's view too.
+                        use += (MIRROR_CLAUSE if canon_entity.get("mirrored") else "") + _side_clause(canon_entity)
+                    r.add(f"{label} ({who}: {trait})", use, f"manifest {role}")
+            plan.refs.append(r)
+        if plan.thumbnail:
+            plan.poster = plan.refs[0].asset if plan.refs and plan.refs[0].asset in POSTER_ASSETS else None
+            plan.design = manifest["poster"] if plan.poster else None
+            plan.design_reason = f"reserved {manifest['poster_mode']} selection (manifest {manifest['reservation']})"
+        g = row["geometry"]
+        plan.geometry = Geometry([(s["w"], s["h"]) for s in g["ratios"]] or [(9, 16)],
+                                 [(s["w"], s["h"]) for s in g["sizes"]],
+                                 [(s["w"], s["h"]) for s in g["exact"]], [(s["w"], s["h"]) for s in g["forbid"]])
+        plan.blocked += blocks.get(n, [])
+        plans[n] = plan
+    geometries = {m: p.geometry for m, p in plans.items()}
+    for plan in plans.values():
+        plan.peer_geometry = geometries
+    return plans
+
+
 # ── V11.19 routing record (JSON schema) and pre-run manifest ─────────────
 ROUTING_SCHEMA = """Routing record, one JSON object per image (dry run: --routing-json; live: _wg_routing_state.json):
   episode               int    episode number
@@ -4702,9 +7344,9 @@ ROUTING_SCHEMA = """Routing record, one JSON object per image (dry run: --routin
   is_first_ghost        bool   first frame after IMG-01 that shows the episode's ghost
   is_furious_attack     bool   furious face or attack: GHOST_02 controls the expression
   is_thumbnail          bool
-  thumbnail_design      str|null  "A" | "B" | "C": the design of the poster actually uploaded, else null
+  thumbnail_design      str|null  the registered design id (A, B, ... J, K, AA) of the poster actually uploaded
   thumbnail_text_mode   str    "AS_PROMPTED" | "TEXT_FREE" | "N/A"
-  folder_1_files        [str]  permanent library files actually uploaded (the resolved PNG/JPG/JPEG variant)
+  folder_1_files        [str]  permanent library files actually uploaded (the approved WEBP/PNG/JPG/JPEG variant)
   folder_2_files        [str]  current-episode files actually uploaded
   ordered_references    [obj]  {order, source FOLDER_1|FOLDER_2, image|asset, file, role, roles}
   total_uploads         int
@@ -4717,6 +7359,18 @@ ROUTING_SCHEMA = """Routing record, one JSON object per image (dry run: --routin
   notes                 [str]  "alternative validated anchor: ..." when another validated image replaces one that
                                is kept but not eligible as a reference (V11.21)
   injected_prefix       str    the exact instruction text placed before the verbatim prompt
+  decision_status       str    V11.23: PLANNED | WAITING_FOR_DEPENDENCY | VERIFIED_OFFLINE | BLOCK_FOR_REVIEW |
+                               RECOVER_ONLY | APPROVED_EXISTING
+  story_uid, artwork_uid str   the story's stable identity (writer metadata, else derived from its Story Name)
+  reservation_id        str    the ACTIVE reservation, "SIMULATED" in a dry run without one, "NONE" when blocked
+  selected_phase        str|null  the story's reserved ghost phase (P01, P02, ...); ghost_phase/ghost_identity: the
+                               phase and identity this image's permanent ghost views come from (null without them)
+  selected_thumbnail_design str|null  the story's reserved design id
+  routing_source        str    LEGACY (prose routing) | MANIFEST (approved wg.routing/1 manifest) | MANIFEST (BLOCKED)
+  plan_source           str    AUTO | REF directive | prompt REFERENCE IMAGE labels | MANIFEST
+  attachment_capacity   int    the verified attachment capacity the plan was checked against (default 5)
+  ordered_references[]  also kind PHASE | POSTER | EPISODE, and for permanent files asset_id (P03.G01, DESIGN.H) and
+                               the sha256 of the verified file
 Roles: PROTAGONIST_IDENTITY, SUPPORTING_CHARACTER_IDENTITY, CHARACTER_IDENTITY, EPISODE_GHOST_IDENTITY,
 EPISODE_GHOST_WARDROBE, PARTIAL_GHOST_REFERENCE, CANONICAL_GHOST_IDENTITY, FURIOUS_ANATOMY_REFERENCE,
 ATTACK_EXPRESSION_ONLY, GHOST_BODY_PROPORTIONS, ENVIRONMENT_CONTINUITY, PREVIOUS_SCENE_CONTINUITY,
@@ -4724,8 +7378,10 @@ EPISODE_STYLE_BASE, THUMBNAIL_COMPOSITION, OWNER_ASSIGNED.
 The live state file also keeps, per image:
   completed[IMG-NN]     {file, sha256, size, dims, saved, baseline generated|adopted|owner, inputs:
                          {agent_version, scene_prompt, scene_prompt_sha256, message_sha256,
-                          references [{id, sha256}], dependencies, thumbnail_design, thumbnail_text_mode,
-                          thumbnail_text_sha256, geometry}}  compared before an existing image is kept;
+                          references [{id, sha256, asset}], ghost_phase, dependencies, thumbnail_design,
+                          thumbnail_text_mode, thumbnail_text_sha256, geometry}}  compared before an existing image is
+                         kept (V11.23: another approved variant of the same registry asset is no change; another
+                         phase or design is);
                          approved (V11.21): when the owner approved the image as it is with --approve EP:IMG; it
                          holds only for the file whose sha256 the record carries (V11.22): a later replacement of
                          the wrong geometry needs its own --approve
@@ -4741,7 +7397,14 @@ The live state file also keeps, per image:
                          never sent again unless the owner runs --resubmit EP:IMG. prior_sha256 is the file that
                          was there before the Send ("none" if there was none); result_sha256 is the validated
                          download, written just before it is saved
-A state file that exists but cannot be read or parsed stops the dry run, the preflight and the live run."""
+  story_identity, selection, routing_source  V11.23: the story identity, the reserved ghost phase and thumbnail
+                         design these outputs are made with (adopted by later runs instead of regenerating them) and
+                         the routing source
+A state file that exists but cannot be read or parsed stops the dry run, the preflight and the live run.
+V11.23 agent state (_wg_agent2_state.sqlite3 beside the agent, never created by the dry run): reservations,
+reservation_stories, usage_history (least-recently-used selection), story_aliases, asset_approvals (--approve-asset),
+manifests and manifest_workflow (approved routing manifests), capabilities (attachment-capacity evidence) and
+job_locks."""
 FOLDER1_SHORT = {"ghost_silent": "G01", "ghost_furious": "G02", "ghost_full_body": "G03",
                  "poster_98": "DESIGN A", "poster_95": "DESIGN B", "poster_download_1": "DESIGN C"}
 
@@ -4752,8 +7415,9 @@ def episode_file(ep, m):
 
 
 def asset_file(key, statuses=None):
+    """The file of a plan key in this episode's phase: the verified file, else the bound phase's registered name."""
     status = (statuses or {}).get(key)
-    return status.name if status is not None and status.ok else REFERENCE_ASSETS[key]
+    return status.name if status is not None else REFERENCE_ASSETS[key]
 
 
 def plan_status(plan, done, blocks, statuses=None, audit=None):
@@ -4782,16 +7446,33 @@ def plan_status(plan, done, blocks, statuses=None, audit=None):
     return "PENDING", []
 
 
+DECISION_STATUS = {"COMPLETED": "APPROVED_EXISTING", "PROVISIONAL": "APPROVED_EXISTING", "KEPT": "APPROVED_EXISTING",
+                   "UNRESOLVED": "RECOVER_ONLY", "BLOCKED": "BLOCK_FOR_REVIEW", "MISSING-REF": "BLOCK_FOR_REVIEW",
+                   "PENDING": "WAITING_FOR_DEPENDENCY", "READY": "VERIFIED_OFFLINE", "STALE": "PLANNED",
+                   "CORRUPT": "PLANNED", "DUPLICATE": "PLANNED"}
+
+
+def decision_status(status):
+    """Requirement 24 decision status of one image: PLANNED (to generate again), WAITING_FOR_DEPENDENCY, VERIFIED_OFFLINE
+    (every reference verified now), BLOCK_FOR_REVIEW, RECOVER_ONLY (an accepted submission is only ever recovered) or
+    APPROVED_EXISTING (an existing output is kept)."""
+    return DECISION_STATUS.get(status, "PLANNED")
+
+
 def routing_record(plan, ep, prompt, status="PENDING", statuses=None, blocked=None):
     """blocked: every reason the image cannot run yet (effective_blocks), default the plan's own reasons."""
     rule = plan.rule.replace("RULE ", "")
     refs = []
     for i, ref in enumerate(plan.refs, 1):
-        row = {"order": i, "source": "FOLDER_2" if ref.image is not None else "FOLDER_1"}
+        row = {"order": i, "source": "FOLDER_2" if ref.image is not None else "FOLDER_1",
+               "kind": "EPISODE" if ref.image is not None else "PHASE" if ref.asset in GHOST_ASSETS else "POSTER"}
         if ref.image is not None:
             row.update(image=f"IMG-{ref.image:02d}", file=episode_file(ep, ref.image))
         else:
-            row.update(asset=ref.asset, file=asset_file(ref.asset, statuses))
+            st = (statuses or {}).get(ref.asset)
+            row.update(asset=ref.asset, file=asset_file(ref.asset, statuses),
+                       asset_id=st.asset_id if st is not None and st.asset is not None else None,
+                       sha256=st.sha256 if st is not None and st.ok else None)
         codes = list(dict.fromkeys(role_code(r) for r in ref.roles))
         row.update(role=codes[0] if codes else "OWNER_ASSIGNED", roles=codes)
         refs.append(row)
@@ -4806,9 +7487,25 @@ def routing_record(plan, ep, prompt, status="PENDING", statuses=None, blocked=No
         "folder_2_files": [episode_file(ep, r.image) for r in plan.refs if r.image is not None],
         "ordered_references": refs, "total_uploads": len(plan.refs), "expected_output_count": 1,
         "dependencies": [f"IMG-{d:02d}" for d in plan.deps], "status": status,
+        "decision_status": decision_status(status),
         "blocked": list(plan.blocked if blocked is None else blocked), "notes": list(plan.notes),
-        "injected_prefix": prefix,
+        "injected_prefix": prefix, **selection_fields(ep, plan),
     }
+
+
+def selection_fields(ep, plan):
+    """V11.23 routing-record fields: story identity, reservation, phase, identity, design and routing source."""
+    identity = getattr(ep, "identity", None)
+    selection = getattr(ep, "selection", None) or {}
+    ghost = any(r.asset in GHOST_ASSETS for r in plan.refs)
+    return {"story_uid": identity.story_uid if identity else None,
+            "artwork_uid": identity.artwork_uid if identity else None,
+            "reservation_id": selection.get("reservation_id"),
+            "ghost_phase": selection.get("phase") if ghost else None,
+            "ghost_identity": selection.get("identity") if ghost else None,
+            "selected_phase": selection.get("phase"), "selected_thumbnail_design": selection.get("design"),
+            "routing_source": getattr(ep, "routing", "LEGACY"), "plan_source": plan.origin,
+            "attachment_capacity": getattr(ep, "capacity", DEFAULT_ATTACHMENT_CAPACITY)}
 
 
 def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout="", audit=None):
@@ -4828,8 +7525,13 @@ def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout="", au
     widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(head)]
     line = lambda cells: " | ".join(c.ljust(widths[i]) for i, c in enumerate(cells)).rstrip()
     out = [line(head), "-+-".join("-" * w for w in widths)] + [line(r) for r in rows]
-    out.append("Folder 1 aliases: " + " | ".join(f"{FOLDER1_SHORT[k]} = {asset_file(k, statuses)}"
-                                                for k in REFERENCE_ASSETS))
+    # Without a reserved ghost phase (a story without the WO GALI ghost) its views are not applicable.
+    no_phase = {k for k in GHOST_ASSETS if statuses is not None and k in statuses and
+                statuses[k].reason.startswith("NO GHOST PHASE RESERVED")}
+    out.append("Folder 1 aliases: " + (" | ".join(f"{FOLDER1_SHORT[k]} = {asset_file(k, statuses)}"
+                                                 for k in REFERENCE_ASSETS
+                                                 if k in used_f1 or (k in GHOST_ASSETS and k not in no_phase))
+                                       or "none (no ghost phase reserved and no poster planned)"))
     used_f2 = sorted({r.image for p in plans.values() for r in p.refs if r.image is not None})
     if used_f2:
         out.append("Folder 2 files: " + " | ".join(f"IMG-{m:02d} = {episode_file(ep, m)}" for m in used_f2))
@@ -4867,12 +7569,17 @@ def manifest_lines(ep, plans, done, blocks, statuses, folder=None, layout="", au
             out.append(f"Inventory IMG-{n:02d} {a.state}: " + "; ".join(a.reasons + a.notes))
     designs = [f"IMG-{n:02d} Design {p.design} = {asset_file(p.poster, statuses)} ({p.design_reason})"
                for n, p in sorted(plans.items()) if p.thumbnail and p.poster]
-    ready = sum(1 for k in REFERENCE_ASSETS if statuses is not None and statuses[k].ok)
+    # The phase's three views and every enabled design (registered but disabled designs are never used).
+    keys = [k for k in REFERENCE_ASSETS if statuses is not None and k in statuses and k not in no_phase and
+            (k in GHOST_ASSETS or REGISTRY.designs.get(POSTER_DESIGN.get(k)) is None or
+             REGISTRY.designs[POSTER_DESIGN[k]].enabled)]
+    ready = sum(1 for k in keys if statuses[k].ok)
     conflicts = [f"IMG-{n:02d}: {why}" for n, whys in sorted(blocks.items()) for why in whys]
     conflicts += [f"IMG-{n:02d}: {note}" for n, p in sorted(plans.items()) for note in p.notes
                   if note.startswith(("IMG-01 reference instruction", "exhaustive", "Design"))]
     out.append(f"Summary: {len(plans)} image items | permanent references "
-               f"{ready if statuses is not None else '?'}/6 READY | planned episode references {f2_count} | "
+               f"{ready if statuses is not None else '?'}/{len(keys) if statuses is not None else '?'} READY | "
+               f"planned episode references {f2_count} | "
                f"thumbnail design {'; '.join(designs) or 'none'} | total planned attachments "
                f"{sum(len(p.refs) for p in plans.values())} | missing references: "
                f"{'; '.join(missing_all) or 'none'} | unresolved routing conflicts: {'; '.join(conflicts) or 'none'}")
@@ -5165,7 +7872,12 @@ def _scene_size(span, w, h):
     return any(int(b) and h and abs(int(a) / int(b) - w / h) > 0.03 for a, b in RATIO_IN_TEXT_RE.findall(span))
 
 
-SIZE_STRONG_BEFORE_RE = re.compile(r"\b(?:exactly|precisely|strictly|only)\s*[:=]?\s*(?:(?:at|of|to|is|as)\s+)?$", re.I)
+SIZE_STRONG_BEFORE_RE = re.compile(r"\b(?:exactly|precisely|strictly|only)\s*[:=]?\s*(?:(?:at|of|to|is|as)\s+)?$|"
+                                   # V11.23: "one true 1080x1920", "true vertical 1080x1920"
+                                   r"\btrue\s+(?:(?:vertical|portrait|9:16)\s+){0,2}$", re.I)
+# V11.23: "1080 pixels wide and 1920 pixels tall" is the size 1080x1920 (read like "1080x1920 pixels").
+WIDE_TALL_RE = re.compile(r"(?<![\d.])([1-9][0-9]{2,3})\s*(?:pixels?|px)\s+wide\s*(?:,\s*)?(?:and|by|x|×)\s+"
+                          r"([1-9][0-9]{2,3})\s*(?:pixels?|px)\s+(?:tall|high)\b", re.I)
 SIZE_MANDATORY_AFTER_RE = re.compile(
     r"^\s*(?:pixels?|px)?\s*(?:only|exactly)\b|^\s*(?:pixels?\s+|px\s+)?(?:canvas|output)\b|"
     r"^\s*(?:pixels?\s+|px\s+)?(?:is|are)\s+(?:required|mandatory)\b", re.I)
@@ -5300,6 +8012,8 @@ def output_geometry(prompt, header=""):
     """The approved geometry of one image. Sizes in its blueprint heading ('IMG-17 (... Thumbnail · 1024x1792 · ...)')
     count like sizes in the prompt; aspect ratios come from the prompt only."""
     unique = lambda sizes: list(dict.fromkeys(sizes))                                    # noqa: E731
+    prompt = WIDE_TALL_RE.sub(lambda m: f"{m[1]}x{m[2]} pixels", prompt)
+    header = WIDE_TALL_RE.sub(lambda m: f"{m[1]}x{m[2]} pixels", header or "")
     ratios = []
     for m in RATIO_IN_PROMPT_RE.finditer(prompt):
         w, h = int(m[1] or m[3]), int(m[2] or m[4])
@@ -6439,6 +9153,15 @@ class ReferenceRejected(RuntimeError):
     """ChatGPT refused the planned attachment count. Nothing was sent and no reference is dropped."""
 
 
+class ComposerBlocked(ReferenceRejected):
+    """V11.23: the composer is not provably empty, or holds text or attachments the agent did not create; nothing is
+    deleted and nothing is sent (BLOCK_FOR_REVIEW)."""
+
+
+# Openings of every message this agent writes (a composer draft that starts so is the agent's own leftover).
+AGENT_TEXT_PREFIXES = ("STRICT REFERENCE PRIORITY", "Follow the exact current scene")
+
+
 class ReferenceMismatch(RuntimeError):
     """The composer shows different, reordered or duplicated reference previews. Nothing was sent."""
 
@@ -6467,28 +9190,158 @@ PREVIEW_HASH_JS = r"""async (id) => {
 
 
 class RefFile:
-    """One validated reference image for a single upload. Read-only: never opened for writing."""
+    """One validated reference image for a single upload. Read-only: never opened for writing. V11.23: it keeps the
+    exact bytes it validated, and the upload sends those bytes (never a later re-read of the path); kind is its
+    allowlist source: PHASE (a view of the episode's locked phase), POSTER (the reserved thumbnail design) or
+    EPISODE (a strictly earlier verified image of this episode)."""
 
-    def __init__(self, path, source, roles=()):
+    def __init__(self, path, source, roles=(), *, kind=None, asset_id=None, image=None, expected_sha=None):
         self.path = Path(path)
         self.name = self.path.name
         self.source = source
         self.roles = list(roles)
+        self.kind = kind or ("EPISODE" if source == "CURRENT EPISODE" else
+                             "PHASE" if "GHOST" in str(source).upper() else "POSTER")
+        self.asset_id, self.image = asset_id, image
         self.stamp = fingerprint(self.path)
         data = self.path.read_bytes()
-        head = image_header(data)
+        head = reference_header(data)
         if isinstance(head, str):
             raise ValueError(f"{self.name}: {head}")
-        self.fmt, self.width, self.height = head
+        self.fmt, self.width, self.height, animated = head
+        if animated:
+            raise ValueError(f"{self.name}: animated images are never uploaded as references")
         self.size = len(data)
+        self.data = bytes(data)
         self.sha256 = hashlib.sha256(data).hexdigest()
+        if expected_sha and self.sha256 != expected_sha:
+            raise ValueError(f"{self.name}: content differs from the verified file (sha256 {self.sha256}, verified "
+                             f"{expected_sha})")
         ext = "." + self.name.rsplit(".", 1)[-1].lower()
-        self.mime, self.ext = ("image/png", ext) if self.fmt == "PNG" else ("image/jpeg", ext)
+        self.mime, self.ext = FORMAT_MIME[self.fmt], ext
         if fingerprint(self.path) != self.stamp:
             raise ValueError(f"{self.name} changed while it was being read")
 
     def unchanged(self):
         return fingerprint(self.path) == self.stamp
+
+    def payload(self):
+        """The Playwright file payload: the validated bytes under the file's own name."""
+        return {"name": self.name, "mimeType": self.mime, "buffer": self.data}
+
+
+class UploadPolicy:
+    """Requirement 30: the hard allowlist of one generation request, built from trusted state only (never from the
+    files about to be uploaded): Source A, the verified views of the episode's locked phase; Source B, the single
+    reserved poster, only for the thumbnail; Source C, strictly earlier verified images of this episode, each with
+    the SHA-256 it was verified with. Every other file is refused inside both upload paths."""
+
+    def __init__(self, n, folder, *, thumbnail=False, phase=None, phase_assets=None, poster=None, earlier=None,
+                 names=None, probe=frozenset()):
+        self.n, self.folder, self.thumbnail, self.phase = n, Path(folder), thumbnail, phase
+        self.probe = frozenset(probe)                   # --probe-capacity only: the in-memory probe images
+        self.phase_assets = dict(phase_assets or {})   # asset_id -> (path, sha256) of the locked phase only
+        self.poster = poster                            # (asset_id, path, sha256) of the reserved design, or None
+        self.earlier = dict(earlier or {})              # image number -> sha256 of the verified earlier image
+        self.names = dict(names or {})                  # image number -> expected file name in the episode folder
+
+    def problem(self, ref):
+        """'' when ref is allowed for this request, else the reason."""
+        if hashlib.sha256(ref.data).hexdigest() != ref.sha256:
+            return "its bytes changed in memory after validation"
+        if ref.kind == "PROBE":
+            # A capacity probe uploads only its own synthetic in-memory images, never a file, and never sends.
+            return "" if ref.path is None and ref.sha256 in self.probe else "not a capacity-probe image of this probe"
+        if ref.path is None:
+            return "no file path"
+        raw = Path(ref.path)
+        if ".." in raw.parts:
+            return "path traversal ('..') in the path"
+        problem = unsafe_path_problem(raw, raw.parent)
+        if problem:
+            return problem
+        try:
+            siblings = [e for e in os.listdir(raw.parent) if _nfc(e).casefold() == _nfc(ref.name).casefold()]
+        except OSError as exc:
+            return f"its directory cannot be listed ({short_err(exc)})"
+        if len(siblings) != 1:
+            return "case or Unicode collision: " + " | ".join(map(repr, siblings or [ref.name]))
+        if ref.kind == "PHASE":
+            entry = self.phase_assets.get(ref.asset_id)
+            if entry is None:
+                return (f"{ref.asset_id or ref.name} is not a view of the locked phase {self.phase} (another phase, an "
+                        "unregistered file or an unverified view)")
+            path, sha = entry
+            if raw.resolve() != Path(path).resolve() or ref.sha256 != sha:
+                return f"it is not the verified file of {ref.asset_id} ({Path(path).name}, sha256 {sha[:12]}…)"
+            return ""
+        if ref.kind == "POSTER":
+            if not self.thumbnail:
+                return "a thumbnail poster is only ever attached to the final thumbnail"
+            if self.poster is None or ref.asset_id != self.poster[0]:
+                return f"{ref.asset_id or ref.name} is not the poster reserved for this story"
+            if raw.resolve() != Path(self.poster[1]).resolve() or ref.sha256 != self.poster[2]:
+                return f"it is not the verified file of the reserved poster {self.poster[0]}"
+            return ""
+        if ref.kind == "EPISODE":
+            m = ref.image
+            if not isinstance(m, int) or m >= self.n:
+                return f"IMG-{m:02d} is not strictly earlier than IMG-{self.n:02d}" if isinstance(m, int) else \
+                    "no image number"
+            if raw.parent.resolve() != self.folder.resolve():
+                return f"it is not in this episode's folder {self.folder}"
+            if m not in self.earlier:
+                return f"IMG-{m:02d} is not a verified earlier image of this episode"
+            if self.names.get(m) and ref.name != self.names[m]:
+                return f"{ref.name} is not this episode's IMG-{m:02d} file {self.names[m]}"
+            if ref.sha256 != self.earlier[m]:
+                return f"its content is not the verified IMG-{m:02d} (sha256 {self.earlier[m][:12]}…)"
+            return ""
+        return f"unknown reference source {ref.kind!r}"
+
+
+class ProbeFile:
+    """One synthetic in-memory image of the attachment-capacity probe (never written to disk, never a reference)."""
+
+    def __init__(self, i):
+        import zlib
+        import struct
+        w = h = 64
+        color = bytes(((37 * i) % 256, (91 * i + 40) % 256, (53 * i + 90) % 256))
+        rows = b"".join(b"\0" + color * w for _ in range(h))
+
+        def chunk(tag, body):
+            return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+        self.data = (PNG_SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+                     chunk(b"tEXt", b"Comment\0WO GALI Agent 2 attachment capacity probe " + str(i + 1).encode()) +
+                     chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+        self.name, self.path, self.source = f"wg_capacity_probe_{i + 1:02d}.png", None, "CAPACITY PROBE"
+        self.roles, self.kind, self.asset_id, self.image = ["CAPACITY PROBE"], "PROBE", None, None
+        self.fmt, self.width, self.height, self.size = "PNG", w, h, len(self.data)
+        self.sha256 = hashlib.sha256(self.data).hexdigest()
+        self.mime, self.ext = "image/png", ".png"
+
+    def unchanged(self):
+        return True
+
+    def payload(self):
+        return {"name": self.name, "mimeType": self.mime, "buffer": self.data}
+
+
+def authorize_upload(policy, refs):
+    """The single gate both upload paths pass (set_input_files and the file chooser). -> the file payloads of exactly
+    these verified bytes; raises ReferenceRejected (nothing uploaded, nothing sent) for any file outside the
+    allowlist."""
+    if policy is None:
+        raise ReferenceRejected("no upload allowlist for this request; nothing is uploaded or sent")
+    payloads = []
+    for ref in refs:
+        problem = policy.problem(ref)
+        if problem:
+            raise ReferenceRejected(f"IMG-{policy.n:02d}: upload of {ref.name} refused ({ref.kind}): {problem}. "
+                                    "Nothing uploaded or sent.")
+        payloads.append(ref.payload())
+    return payloads
 
 
 VIEWER_FLAGS = ("bigCount", "hostFound", "downloadsFound", "filteredByPreviousControls",
@@ -6515,6 +9368,15 @@ class Slot:
         # Generation transaction hook: mark(state, detail="") records SUBMITTING right before the click,
         # ACKNOWLEDGED after it and every later state, so an accepted prompt is never sent twice.
         self.mark = lambda state, detail="": None
+        # V11.23: the upload allowlist of the current request (UploadPolicy), the verified attachment capacity, and
+        # a last check run right before SUBMITTING (revalidate() -> problem or '').
+        self.policy: Optional[UploadPolicy] = None
+        self.capacity = DEFAULT_ATTACHMENT_CAPACITY
+        self.revalidate = None
+        self.library_names = library_names()
+        self.on_verified = None               # on_verified(count): ordered, byte-verified attachments (evidence)
+        self.staged_here = 0                  # files this tab attached since its composer was last proven empty
+        self.pasted: List[str] = []           # texts this tab pasted in this run (its own possible leftovers)
         self.reset()
 
     def reset(self):
@@ -6532,6 +9394,20 @@ class Slot:
         self.result_seen = False              # the current turn has shown its image: it can no longer be "rejected"
         self.candidate = ""
         self.candidate_since = 0.0
+
+    def final_check(self):
+        """Right before Send: the staged files are still exactly the authorized, verified bytes, unchanged on disk,
+        and the request is still allowed (revalidate hook: reservation, approvals, eligibility)."""
+        if self.refs:
+            authorize_upload(self.policy, self.refs)
+        for ref in self.refs:
+            if not ref.unchanged():
+                raise ReferenceRejected(f"{self.name}: {ref.name} changed on disk after it was verified and staged. "
+                                        "Nothing sent.")
+        if self.revalidate is not None:
+            problem = self.revalidate()
+            if problem:
+                raise ReferenceRejected(f"{self.name}: {problem}. Nothing sent.")
 
     def other_chat(self, cid):
         return next((name for name, other in self.episode_cids.items()
@@ -6565,7 +9441,7 @@ class Slot:
                     userId=self.user_id, bound=self.bound, text=self.text, ref=self.ref,
                     uploadId=self.upload_id, refNames=list(self.ref_names), refSizes=list(self.ref_sizes),
                     bindings=self.ref_bindings,
-                    types=[list(t) for t in self.ref_types], libraryNames=list(REFERENCE_ASSETS.values()),
+                    types=[list(t) for t in self.ref_types], libraryNames=list(self.library_names),
                     limitPattern=UPLOAD_LIMIT_PATTERN, **kwargs)
         state = await asyncio.wait_for(page.evaluate(DOM, args), 12)
         self.assert_epoch(epoch)
@@ -6633,6 +9509,12 @@ class Slot:
         names, sizes = [r.name for r in refs], [r.size for r in refs]
         if not refs or len({n.casefold() for n in names}) != len(names):
             raise ValueError("Reference plan is empty or repeats a file name; identity cannot be verified")
+        if len(refs) > self.capacity:
+            raise ReferenceRejected(f"{self.name}: {len(refs)} references exceed the verified attachment capacity "
+                                    f"{self.capacity}. Nothing uploaded or sent; no reference was dropped.")
+        # V11.23: the complete set passes the allowlist before the first file is attached (each stage is checked
+        # again at its own upload call).
+        authorize_upload(self.policy, refs)
         for ref in refs:
             if not await asyncio.to_thread(ref.unchanged):
                 raise ValueError(f"Reference changed after validation: {ref.path}")
@@ -6667,12 +9549,14 @@ class Slot:
             state = await self.inspect("input", stage=stage)
             if state.get("input"):
                 batch = refs[stage:] if state.get("multiple") and not single else refs[stage:stage + 1]
-                await page.locator('[data-wg-file=yes]').set_input_files([str(r.path) for r in batch], timeout=12000)
+                await page.locator('[data-wg-file=yes]').set_input_files(authorize_upload(self.policy, batch),
+                                                                         timeout=12000)
             elif state.get("plus") or state.get("shortcut"):
                 batch = await self._choose_files(page, state, refs, stage, single, row, dismiss_menu, PlaywrightTimeout)
             else:
                 raise RuntimeError("Upload unavailable")
             stage += len(batch)
+            self.staged_here += len(batch)
             self.staged_upload = self.staged_upload and len(batch) == 1
             self.ref_names, self.ref_sizes = names[:stage], sizes[:stage]
             if stage < len(refs):
@@ -6728,7 +9612,7 @@ class Slot:
                                        [chooser.element, self.upload_id, stage]):
                 raise RuntimeError("Upload chooser no longer belongs to the composer or rejects these file types")
             batch = refs[stage:] if chooser.is_multiple() and not single else refs[stage:stage + 1]
-            await chooser.set_files([str(r.path) for r in batch], timeout=10000)
+            await chooser.set_files(authorize_upload(self.policy, batch), timeout=10000)
             return batch
         finally:
             with suppress(Exception):
@@ -6770,9 +9654,9 @@ class Slot:
                                "Nothing sent.") from None
 
     async def verify_previews(self, bound, refs):
-        """Identity and order of every attachment before any text is pasted. Evidence per file is either
-        HASH (the local preview bytes equal the planned file) or STAGE (the file was added alone in its own
-        verified selection and nothing moved). A missing preview image is never accepted as evidence."""
+        """Identity and order of every attachment before any text is pasted. V11.23: the only evidence is HASH,
+        the preview bytes of position i equal the verified bytes of planned file i. A missing, transformed or
+        unreadable preview blocks the request (no one-file-selection, name or size evidence any more)."""
         self.ref_bindings = self.ref_digests = None
         tags = await self.inspect("refslots")
         for _ in range(3):
@@ -6794,50 +9678,35 @@ class Slot:
         rows = await asyncio.wait_for(bound.evaluate(PREVIEW_HASH_JS, self.upload_id), 20)
         found = {r.get("i"): r for r in rows}
         index = {r.sha256: i for i, r in enumerate(refs)}
-        hashes, evidence, unverified = set(), [], []
+        hashes, evidence = set(), []
         for i, ref in enumerate(refs):
             row = found.get(i) or {}
             digest = row.get("hash")
+            if digest and digest in hashes:
+                raise ReferenceMismatch(f"{self.name}: duplicate attachment preview at position {i + 1}. Nothing sent.")
             if digest:
-                if digest in hashes:
-                    raise ReferenceMismatch(f"{self.name}: duplicate attachment preview at position {i + 1}. Nothing sent.")
                 hashes.add(digest)
-                if digest == ref.sha256:
-                    evidence.append(f"{i + 1}:HASH")
-                    continue
-                if digest in index:
-                    # Adding one file per selection fixes the order by construction.
-                    self.force_incremental = True
-                    raise OrderUnproven(f"{self.name}: attachment order mismatch, position {i + 1} shows "
-                                        f"{refs[index[digest]].name} instead of {ref.name}. Nothing sent.")
-                # A re-encoded or resized preview matches no file; it needs one-file selection evidence.
-            w, h = row.get("w") or 0, row.get("h") or 0
-            if w and h:
-                ratio = w / h
-                own = abs(ratio / (ref.width / ref.height) - 1)
-                other = [j for j, r in enumerate(refs) if j != i and abs(ratio / (r.width / r.height) - 1) <= 0.02]
-                if own > 0.08 and other:
-                    self.force_incremental = True
-                    raise OrderUnproven(f"{self.name}: preview {i + 1} has the shape of {refs[other[0]].name}, "
-                                        f"not {ref.name}. Nothing sent.")
-            unverified.append(f"{i + 1}:{row.get('why') or 'transformed preview'}")
-            evidence.append(f"{i + 1}:STAGE({row.get('why') or 'transformed preview'})")
-        if unverified and len(refs) > 1 and not self.staged_upload:
-            # Without matching preview bytes a multi-file selection does not prove which file is where.
-            self.force_incremental = True
-            raise OrderUnproven(f"{self.name}: attachment order cannot be proven from previews "
-                                f"({', '.join(unverified)}). Nothing sent.")
+            if digest == ref.sha256:
+                evidence.append(f"{i + 1}:HASH")
+                continue
+            if digest in index:
+                # Adding one file per selection fixes the order by construction; the bytes still prove each file.
+                self.force_incremental = True
+                raise OrderUnproven(f"{self.name}: attachment order mismatch, position {i + 1} shows "
+                                    f"{refs[index[digest]].name} instead of {ref.name}. Nothing sent.")
+            # V11.23 (Requirement 22): a file name, an upload event, a one-file selection or matching dimensions are
+            # no identity evidence. A preview that is not byte-identical to the verified file (re-encoded, resized or
+            # unreadable) blocks the request.
+            raise ReferenceMismatch(f"{self.name}: attachment {i + 1} ({ref.name}) shows a preview that is not "
+                                    f"byte-identical to the verified file ({row.get('why') or 'transformed preview'}), "
+                                    "so its identity and order cannot be verified. BLOCK_FOR_REVIEW: nothing sent.")
         # Bound now; the page script re-checks these bindings inside the Send click itself.
         self.ref_bindings = [{"tag": row.get("tag", ""), "key": row.get("key", "")} for row in
                              sorted(slots, key=lambda r: r.get("i", 0))]
         self.ref_digests = [(found.get(i) or {}).get("hash") for i in range(len(refs))]
-        hashed = sum(1 for e in evidence if e.endswith(":HASH"))
-        detail = f"{hashed}/{len(refs)} by preview bytes"
-        if unverified:
-            detail += (f", {len(unverified)} by one-file selection evidence (preview not byte-comparable: "
-                       f"{', '.join(unverified)}; file name, size and position verified)")
-        log(f"{self.name}: attachment identity {' '.join(evidence)}: {detail}")
-        return hashed
+        log(f"{self.name}: attachment identity {' '.join(evidence)}: {len(refs)}/{len(refs)} by preview bytes, in "
+            "plan order")
+        return len(refs)
 
     async def rebind_previews(self, bound):
         """The composer gave the verified previews new URLs while every tagged attachment stayed at its position
@@ -6868,6 +9737,39 @@ class Slot:
         self.ref_digests = digests
         log(f"{self.name}: attachment preview URLs changed with every attachment in place; identical preview bytes "
             "re-verified and bindings refreshed")
+
+    async def probe(self, count, record):
+        """--probe-capacity: attach `count` distinct synthetic probe images to this tab's empty composer through the
+        normal upload path, verify every preview by its bytes and in order, record the evidence (record(count)), then
+        clear the composer. No text is typed and nothing is ever sent. Returns the verified count."""
+        refs = [ProbeFile(i) for i in range(count)]
+        self.policy = UploadPolicy(0, Path("."), probe={r.sha256 for r in refs})
+        self.capacity = count
+        epoch = self.switches
+        async with self.transaction(epoch):
+            self.refs, self.ref = list(refs), True
+            self.ref_names, self.ref_sizes, self.ref_types = [], [], []
+            self.ref_bindings = self.ref_digests = None
+            self.text = ""
+            await self.restore()
+            bound = self.page
+            await self.foreground(bound)
+            if not self.cid:
+                await self.clean_start()
+            await self.empty_composer(bound)
+            try:
+                await self.upload(refs)
+                await self.wait_attached(bound, len(refs))
+                verified = await self.verify_previews(bound, refs)
+                if verified != count:
+                    raise ReferenceMismatch(f"{self.name}: {verified}/{count} probe previews verified")
+                record(count)
+                log(f"{self.name}: attachment capacity {count} verified: {count} distinct files attached in order and "
+                    "proven by their preview bytes; nothing was sent")
+                return count
+            finally:
+                with suppress(Exception):
+                    await self.clear_composer(bound)
 
     async def foreground(self, bound):
         if self.page is not bound or bound.is_closed():
@@ -6922,19 +9824,66 @@ class Slot:
         raise RuntimeError(f"{self.name}: composer did not clear")
 
     async def clean_start(self):
-        # Let hydration finish before clearing a restored draft or uploading.
+        # Let hydration finish (a restored draft appears late) before the empty-composer guard decides anything.
         await self.foreground(self.page)
         stable = 0
         for _ in range(32):
             await asyncio.sleep(0.25)
             state = await self.inspect()
             stable = stable + 1 if state.get("editor") and not state.get("busy") else 0
-            if stable >= 6:
-                if not state.get("empty") or state.get("hasDraft"):
-                    await self.clear_composer(self.page)
+            if stable >= 6 or state.get("dialogText"):
                 return
-            if state.get("dialogText"):
-                return
+
+    def _agent_text(self, preview):
+        """Composer text this agent wrote: one of its own message openings, or the start of a message this tab pasted
+        in this run. Anything else may be the owner's draft."""
+        p = (preview or "").strip()
+        if not p:
+            return True
+        if p.startswith(AGENT_TEXT_PREFIXES):
+            return True
+        # A start of a message this tab pasted, long enough to be no coincidence (a short owner draft is never ours).
+        return len(p) >= 12 and any(t.strip().startswith(p) for t in list(self.pasted) + [self.text or ""]
+                                    if t and t.strip())
+
+    async def empty_composer(self, bound, st=None):
+        """Requirement 30: before every request (IMG-01 included) the composer holds no attachment, chip, preview,
+        pending upload or residual text, it is this tab's conversation and no dialog covers it. Only leftovers the
+        agent can prove are its own are cleared (its own conversation, text it wrote, files it attached in this tab);
+        anything else is never deleted: BLOCK_FOR_REVIEW, nothing sent. An unknown attachment count blocks."""
+        st = st or await self.inspect()
+        if not st.get("editor"):
+            raise ComposerBlocked(f"{self.name}: no composer editor found. BLOCK_FOR_REVIEW: nothing sent.")
+        units = st.get("units")
+        if not isinstance(units, int) or isinstance(units, bool) or units < 0:
+            raise ComposerBlocked(f"{self.name}: the composer's attachment count is unknown. BLOCK_FOR_REVIEW: "
+                                  "nothing sent.")
+        url = str(getattr(getattr(self, "page", None), "url", "") or "")
+        shown = st.get("cid") or (re.split(r"[/?#]", url.split("/c/", 1)[1], maxsplit=1)[0] if "/c/" in url else "")
+        if self.cid and shown != self.cid:
+            raise ComposerBlocked(f"{self.name}: the composer belongs to conversation {shown or 'a new chat'}, not this "
+                                  f"tab's {self.cid}. BLOCK_FOR_REVIEW: nothing sent.")
+        files, text = units > 0 or not st.get("empty"), bool(st.get("hasDraft"))
+        if files or text:
+            # Only what this tab itself pasted or attached is its own (also in its own conversation).
+            text_ok = not text or self._agent_text(st.get("draftPreview", ""))
+            files_ok = not files or 0 < units <= self.staged_here
+            if not (text_ok and files_ok):
+                what = " and ".join(x for x, bad in (("text", not text_ok), (f"{units} attachment(s)", not files_ok))
+                                    if bad)
+                raise ComposerBlocked(f"{self.name}: the composer already holds {what} that this agent did not "
+                                      f"create ({st.get('draftPreview', '')!r}). It is never deleted: send or clear it "
+                                      "yourself in Brave, then run again. BLOCK_FOR_REVIEW: nothing sent.")
+            log(f"{self.name}: clearing this agent's own leftover " +
+                " and ".join(x for x, on in (("text", text), (f"{units} attachment(s)", files)) if on))
+            await self.clear_composer(bound)
+            st = await self.inspect()
+        if not st.get("editor") or not st.get("empty") or st.get("hasDraft") or st.get("busy") or st.get("units"):
+            raise ComposerBlocked(f"{self.name}: the composer is not empty before this request (attachments="
+                                  f"{st.get('units')}, text={bool(st.get('hasDraft'))}, busy={bool(st.get('busy'))}). "
+                                  "BLOCK_FOR_REVIEW: nothing sent.")
+        self.staged_here = 0
+        return st
 
     async def native_paste(self, bound, *, clear_only=False):
         """Use browser input on this tab only. No OS clipboard and no Enter."""
@@ -6959,6 +9908,7 @@ class Slot:
         await self.page.keyboard.press("Backspace")
         await verify_focus()
         if not clear_only:
+            self.pasted.append(self.text)
             await self.page.keyboard.insert_text(self.text)
         return target
 
@@ -7012,7 +9962,6 @@ class Slot:
             self.ref_names, self.ref_sizes, self.ref_types = [], [], []
             self.ref_bindings = self.ref_digests = None
             self.upload_id = ""
-            recovering = self.resync
             await self.restore()
             bound = self.page
             await self.foreground(bound)
@@ -7038,17 +9987,16 @@ class Slot:
                     if st.get("editor") and not st["busy"]:
                         break
                     await asyncio.sleep(0.5)
-            if recovering or not st.get("empty") or st.get("hasDraft"):
-                await self.clear_composer(bound)
-                st = await self.inspect()
-            if not st.get("editor") or not st.get("empty") or st.get("hasDraft") or st.get("busy"):
-                raise RuntimeError("Unexpected draft or attachment before composing")
+            # V11.23: the empty-composer guard (never deletes what the agent did not create).
+            st = await self.empty_composer(bound, st)
             if self.refs:
                 for again in range(2):
                     await self.upload(self.refs)
                     await self.wait_attached(bound, len(self.refs))
                     try:
                         await self.verify_previews(bound, self.refs)
+                        if self.on_verified is not None:
+                            self.on_verified(len(self.refs))
                         break
                     except OrderUnproven as exc:
                         if again or self.staged_upload:
@@ -7115,6 +10063,9 @@ class Slot:
                         await self.foreground(bound)
                         if self.cooldown.remaining() or not self.cooldown.resumed.is_set():
                             raise Paused("Cooldown started before Send")
+                        # V11.23: the request is revalidated immediately before Send (allowlist, unchanged files,
+                        # reservation and approvals); a failure here sends nothing.
+                        await asyncio.to_thread(self.final_check)
                         # Persisted before the click: if anything stops now, a restart never resends blindly.
                         self.mark("SUBMITTING")
                         try:
@@ -7484,11 +10435,74 @@ def _changed_reference_problem(plan, m, path):
     return f"is now {w}x{h}: {problem}" if problem else ""
 
 
-def resolve_references(plan, folder, library, seen, stamps, ineligible=None, revalidate=None):
+def episode_library(ep, library):
+    """The library bound to the story's locked ghost phase (route_story sets ep.library; a plan made without it uses
+    its selection's phase)."""
+    lib = getattr(ep, "library", None)
+    if lib is not None:
+        return lib
+    phase = (getattr(ep, "selection", None) or {}).get("phase")
+    return library.for_phase(phase) if library is not None else None
+
+
+def upload_policy(n, plan, folder, library, ep, earlier):
+    """The exact allowlist of one request from trusted state: the verified views of the locked phase that the plan
+    attaches, the reserved poster (thumbnail only) and the plan's verified earlier images with their SHA-256."""
+    phase = library.phase
+    phase_assets = {}
+    for key in plan.assets:
+        if key not in GHOST_ASSETS:
+            continue
+        st = library.verified_status(key)
+        if st is not None and st.ok and st.asset.phase == phase:
+            phase_assets[st.asset_id] = (st.path, st.sha256)
+    poster = None
+    reserved = (getattr(ep, "selection", None) or {}).get("design")
+    if plan.thumbnail and plan.poster:
+        st = library.verified_status(plan.poster)
+        if st is not None and st.ok and st.asset.design == reserved:
+            poster = (st.asset_id, st.path, st.sha256)
+    return UploadPolicy(n, folder, thumbnail=plan.thumbnail, phase=phase, phase_assets=phase_assets, poster=poster,
+                        earlier=earlier, names={m: output(folder, m).name for m in earlier})
+
+
+def request_problem(plan, refs, library, seen, shas):
+    """Revalidation right before Send: every episode reference is still a verified earlier image with exactly these
+    bytes, every permanent reference still the verified file of the locked phase or the reserved poster."""
+    if len(refs) != len(plan.refs):
+        return f"{len(refs)} files resolved for {len(plan.refs)} planned references"
+    for ref, f in zip(plan.refs, refs):
+        if ref.image is not None:
+            if ref.image not in seen or shas.get(ref.image) != f.sha256:
+                return f"IMG-{ref.image:02d} is no longer the verified earlier image that was staged"
+        else:
+            st = library.verified_status(ref.asset)
+            if st is None or st.sha256 != f.sha256 or fingerprint(Path(st.path)) != st.stamp:
+                return f"{f.name} is no longer the verified permanent reference {ref.asset} of phase {library.phase}"
+    return ""
+
+
+def submission_facts(ep, plan, refs, slot, prior):
+    """What a SUBMITTING record binds (Requirement 23): story and artwork identity, reservation, phase, poster, the
+    exact ordered attachments and the conversation of the request."""
+    identity = getattr(ep, "identity", None)
+    selection = getattr(ep, "selection", None) or {}
+    return {"prior_sha256": prior, "story_uid": identity.story_uid if identity else None,
+            "artwork_uid": identity.artwork_uid if identity else None,
+            "reservation_id": selection.get("reservation_id"), "phase": selection.get("phase"),
+            "poster": plan.design if plan.thumbnail else None,
+            "attachments": [{"slot": i, "kind": f.kind, "key": r.key, "asset": f.asset_id, "sha256": f.sha256}
+                            for i, (r, f) in enumerate(zip(plan.refs, refs), 1)],
+            "conversation": slot.cid or "new", "account_epoch": slot.switches}
+
+
+def resolve_references(plan, folder, library, seen, stamps, ineligible=None, revalidate=None, shas=None):
     """Validated files for one plan, aligned 1:1 with plan.refs. Episode files come only from this folder, and only
     images eligible as references (seen); ineligible: {image: reason} for images kept without that eligibility.
     revalidate(m, path) -> problem or '': the full eligibility check of an episode image that changed on disk since
-    it was validated (V11.22: geometry, approval of this exact content, duplicates), not only PNG validity."""
+    it was validated (V11.22: geometry, approval of this exact content, duplicates), not only PNG validity.
+    V11.23: library is the episode's phase-bound library; every file is read once and kept as the exact verified bytes
+    (shas: {image: sha256} of the validated episode images), typed PHASE, POSTER or EPISODE for the upload allowlist."""
     refs, digests = [], {}
     banned = [r for r in plan.refs if (("image", r.image) if r.image is not None else ("asset", r.asset))
               in getattr(plan, "exclusions", [])]
@@ -7519,14 +10533,17 @@ def resolve_references(plan, folder, library, seen, stamps, ineligible=None, rev
                         "this exact file with --approve EP:IMG on the next run.")
                 log(f"IMG-{m:02d} changed on disk since validation; re-validated before use")
                 stamps[m] = stamp
-            item = RefFile(path, "CURRENT EPISODE", ref.roles)
+            item = RefFile(path, "CURRENT EPISODE", ref.roles, kind="EPISODE", image=m,
+                           expected_sha=(shas or {}).get(m))
         else:
             status = library.verified.get(ref.asset)
             if status is None:
-                raise RuntimeError(f"Permanent reference {REFERENCE_ASSETS[ref.asset]} was not verified before startup")
+                raise RuntimeError(f"Permanent reference {ref.asset} of phase {getattr(library, 'phase', '?')} was not "
+                                   "verified before startup")
             if fingerprint(status.path) != status.stamp:
                 raise ValueError(f"Permanent reference changed during the run: {status.path}")
-            item = RefFile(status.path, ref.source, ref.roles)
+            item = RefFile(status.path, ref.source, ref.roles, kind="PHASE" if ref.asset in GHOST_ASSETS else "POSTER",
+                           asset_id=status.asset_id, expected_sha=status.sha256)
         if item.sha256 in digests:
             raise ValueError(f"IMG-{plan.n:02d}: {item.name} is byte-identical to {digests[item.sha256]}; "
                              "the same picture would be attached twice")
@@ -7536,12 +10553,16 @@ def resolve_references(plan, folder, library, seen, stamps, ineligible=None, rev
 
 
 async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False, scan=None, plans=None, library=None,
-                  ep=None, story=None, resubmit=(), approve=()):
+                  ep=None, story=None, resubmit=(), approve=(), capacity=None, on_verified=None, alive=None):
     if len(pages) != 2 or pages[0] is pages[1] or any(p.context is not context for p in pages):
         raise RuntimeError("Two distinct Brave pages in the same profile are required")
     if plans is None or ep is None:
         raise RuntimeError(f"{folder.name}: no reference plans")
     library = library or ReferenceLibrary(folder.parent.parent if folder.name.casefold() == IMAGE_SUBDIR else folder.parent)
+    # V11.23: the library bound to this story's locked ghost phase; no other phase can be resolved, cached or uploaded.
+    library = episode_library(ep, library)
+    capacity = getattr(ep, "capacity", None) if capacity is None else capacity
+    capacity = DEFAULT_ATTACHMENT_CAPACITY if capacity is None else capacity
     ep_no = ep.episode or 0
     # Every permanent file, not only those this run uploads: kept images record and compare all their references.
     statuses = await asyncio.to_thread(library.statuses)
@@ -7575,6 +10596,10 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
         return
     blocks = effective_blocks(plans, done, ineligible)
     blocked = [f"IMG-{n:02d}: " + "; ".join(blocks[n]) for n in sorted(pending) if n in blocks]
+    # V11.23: an image still to generate never needs more attachments than the verified capacity (finished images
+    # are kept as they are).
+    blocked += [f"IMG-{n:02d}: {capacity_block(plans[n], capacity)}" for n in sorted(pending)
+                if len(plans[n].refs) > capacity and n not in blocks]
     if blocked:
         raise ValueError(f"{folder.name}: reference plan blocked, nothing sent:\n" + "\n".join(blocked))
     needed = sorted({k for n in pending for k in plans[n].assets} - set(library.verified))
@@ -7614,8 +10639,10 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
     save = asyncio.Lock()
     episode_cids: Dict[str, str] = {}
     slots = [Slot(p, i, cfg, ui, cooldown, episode_cids) for i, p in enumerate(pages, 1)]
+    names = library_names(library)
     for slot in slots:
         slot.preloaded = preloaded
+        slot.capacity, slot.library_names, slot.on_verified = capacity, names, on_verified
     switch_lock = asyncio.Lock()
     revision = 0
 
@@ -7677,11 +10704,13 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
             raise RuntimeError(f"IMG-{n:02} needs " + ", ".join(f"IMG-{d:02d}" for d in missing) +
                                ", which are not saved yet. Nothing sent.")
         prior = (audit[n].sha if n in audit else "") or "none"
-        # The file that is there before the Send (a stale or duplicate image, or "none") is recorded, so a later
-        # audit can tell it apart from an image the owner saves from this submission's conversation.
-        slot.mark = lambda state, detail="": gen.set(n, state, tab=slot.name, detail=detail,
-                                                     prior_sha256=prior if state == "SUBMITTING" else None)
         refs = []
+        # The file that is there before the Send (a stale or duplicate image, or "none") is recorded, so a later
+        # audit can tell it apart from an image the owner saves from this submission's conversation. V11.23: the
+        # SUBMITTING record also binds the story, phase, poster, exact attachments and conversation of the request.
+        slot.mark = lambda state, detail="": gen.set(n, state, tab=slot.name, detail=detail,
+                                                     **(submission_facts(ep, plan, refs, slot, prior)
+                                                        if state == "SUBMITTING" else {}))
         while True:
             epoch, observed = slot.switches, revision
             if gen.submitted(n) and recoveries >= RESULT_RECOVERY_ROUNDS:
@@ -7698,9 +10727,16 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                     data = await slot.recover(n, folder)
                 else:
                     # Re-resolved for every attempt: a retry rebuilds and re-verifies the complete set.
-                    refs = await asyncio.to_thread(resolve_references, plan, folder, library, seen, stamps,
-                                                   ineligible, revalidate)
+                    refs[:] = await asyncio.to_thread(resolve_references, plan, folder, library, seen, stamps,
+                                                      ineligible, revalidate, shas)
                     recoveries = 0
+                    # V11.23: the request's upload allowlist (trusted state only) and its last check before Send.
+                    slot.policy = upload_policy(n, plan, folder, library, ep,
+                                                {m: shas[m] for m in plan.deps if m in seen and m in shas})
+                    slot.revalidate = lambda: (request_problem(plan, refs, library, seen, shas) or
+                                               ("" if alive is None or alive() else
+                                                "this process no longer holds the episode job lock (another Agent 2 "
+                                                "process took it over)"))
                     data = await slot.generate(n, items[n], folder, plan, refs)
                 slot.assert_epoch(epoch)
                 break
@@ -7778,7 +10814,8 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 for key in plan.assets:
                     other = library.dhashes.get(key)
                     if other is not None and hamming(dh, other) <= DHASH_DUP_MAX_BITS:
-                        raise OutputRejected(f"near copy of reference {REFERENCE_ASSETS[key]}")
+                        name = library.verified[key].name if key in library.verified else REFERENCE_ASSETS[key]
+                        raise OutputRejected(f"near copy of reference {name}")
             except OutputRejected as exc:
                 kept = await asyncio.to_thread(preserve_rejected, folder, n, data, str(exc))
                 gen.set(n, "OUTPUT_REJECTED", tab=slot.name, detail=f"{exc}; download kept as {REJECTED_DIR}/{kept.name}")
@@ -7795,7 +10832,9 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
             # file is the agent's own validated download (and the inputs it was made from), not an owner image.
             ref_shas = ({ref.key: f.sha256 for ref, f in zip(plan.refs, refs)} if len(refs) == len(plan.refs)
                         else current_ref_shas(folder, plan, statuses))
-            inputs = expected_inputs(n, plan, items[n], ref_shas)
+            inputs = expected_inputs(n, plan, items[n], ref_shas,
+                                     {r.key: f.asset_id for r, f in zip(plan.refs, refs) if f.asset_id}
+                                     if len(refs) == len(plan.refs) else ref_asset_ids(plan, statuses))
             # Made from an alternative validated anchor: the kept images it replaces are recorded with it.
             alternative_for = ([f"IMG-{d:02d}" for d in base_plans[n].deps if d in (ineligible or {})]
                                if plan is not base_plans.get(n) else [])
@@ -7839,10 +10878,13 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
     log(f"{folder.name}: strict sequential order " + ", ".join(f"IMG-{n:02d}" for n in order))
     try:
         for n in order:
+            if alive is not None and not alive():
+                raise RuntimeError(f"{folder.name}: another Agent 2 process took over this episode's job lock; "
+                                   f"stopped before IMG-{n:02d}, nothing more is sent")
             slot = slots[0] if n % 2 else slots[1]
             plan = plans[n]
             log(f"IMG-{n:02} routing: {plan.rule} {plan.category} | Folder 1: "
-                f"{', '.join(REFERENCE_ASSETS[k] for k in plan.assets) or 'none'} | Folder 2: "
+                f"{', '.join(library.verified[k].name if k in library.verified else REFERENCE_ASSETS[k] for k in plan.assets) or 'none'} | Folder 2: "
                 f"{', '.join(f'IMG-{d:02d}' for d in plan.deps) or 'none'} | {len(plan.refs)} upload(s)")
             for attempt in range(1, 4):
                 try:
@@ -7943,6 +10985,12 @@ def write_routing_state(folder, ep, story, plans, completed, statuses=None, tran
         # Saved images kept on disk that never guide another image (V11.21), with the reason and the owner's choices.
         "not_eligible_as_reference": {f"IMG-{n:02d}": why for n, why in sorted((ineligible or {}).items())},
     }
+    identity, selection = getattr(ep, "identity", None), getattr(ep, "selection", None) or {}
+    # V11.23: the story identity and the reserved selection these outputs are made with (adopted by later runs).
+    state["story_identity"] = identity.as_dict() if identity is not None else None
+    state["selection"] = {k: selection.get(k) for k in ("phase", "identity", "phase_mode", "design", "design_mode",
+                                                        "excluded_designs", "reservation_id")} if selection else None
+    state["routing_source"] = getattr(ep, "routing", "LEGACY")
     atomic(folder / ROUTING_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
@@ -7972,14 +11020,35 @@ def text_instructions(prompt):
     return " ".join(s for _, _, s in _sentences(prompt) if TEXT_REQUEST_RE.search(s) or STRONG_TEXT_REQUEST_RE.search(s))
 
 
-def expected_inputs(n, plan, prompt, ref_shas):
+def ref_asset_ids(plan, statuses):
+    """{plan key: registry asset id} of the permanent references of a plan that resolve now (V11.23)."""
+    out = {}
+    for key in plan.assets:
+        status = (statuses or {}).get(key)
+        if status is not None and status.asset is not None:
+            out[key] = status.asset_id
+    return out
+
+
+LEGACY_ASSET_IDS = {"ghost_silent": "P01.G01", "ghost_furious": "P01.G02", "ghost_full_body": "P01.G03",
+                    "poster_98": "DESIGN.A", "poster_95": "DESIGN.B", "poster_download_1": "DESIGN.C"}
+
+
+def expected_inputs(n, plan, prompt, ref_shas, assets=None):
     """Everything that decides what image n must look like: the verbatim scene prompt, the exact message sent,
-    the ordered references with their content fingerprints, the thumbnail design and text, and the geometry."""
+    the ordered references with their content fingerprints, the thumbnail design and text, and the geometry.
+    V11.23: each permanent reference also names its registry asset (P03.G01, DESIGN.H), and the ghost phase is
+    recorded, so a change of phase or design is a change of inputs while another approved variant of the same asset
+    is not."""
+    assets = assets or {}
+    phases = sorted({assets[k].split(".")[0] for k in plan.assets if k in GHOST_ASSETS and k in assets})
     return {
         "agent_version": VERSION,
         "scene_prompt": prompt, "scene_prompt_sha256": sha256_text(prompt),
         "message_sha256": sha256_text(message(n, prompt, plan)),
-        "references": [{"id": ref.key, "sha256": ref_shas.get(ref.key)} for ref in plan.refs],
+        "references": [{"id": ref.key, "sha256": ref_shas.get(ref.key),
+                        **({"asset": assets[ref.key]} if ref.key in assets else {})} for ref in plan.refs],
+        "ghost_phase": phases[0] if len(phases) == 1 else None,
         "dependencies": [f"IMG-{d:02d}" for d in plan.deps],
         "thumbnail_design": plan.design if plan.thumbnail else None,
         "thumbnail_text_mode": plan.text_mode,
@@ -8017,8 +11086,21 @@ def input_differences(old, new):
         reasons.append(f"{what}: {', '.join(old_ids) or 'none'} -> {', '.join(new_ids) or 'none'}")
     else:
         for o, c in zip(old.get("references") or [], new["references"]):
-            if o.get("sha256") and c["sha256"] and o["sha256"] != c["sha256"]:
-                reasons.append(f"reference {c['id']} changed since this image was generated")
+            # V11.22 records name no asset: their permanent keys were Phase 01 and Designs A, B and C.
+            o_asset = o.get("asset") or LEGACY_ASSET_IDS.get(o.get("id"))
+            c_asset = c.get("asset")
+            if o_asset and c_asset and o_asset != c_asset:
+                reasons.append(f"reference {c['id']} is now {c_asset} (it was {o_asset}): another ghost phase or "
+                               "design")
+            elif o.get("sha256") and c["sha256"] and o["sha256"] != c["sha256"]:
+                if c_asset and o_asset == c_asset and o.get("asset"):
+                    notes.append(f"reference {c['id']} is now another approved variant of {c_asset} (same registered "
+                                 "asset); the image is kept")
+                elif c_asset and o_asset == c_asset:
+                    notes.append(f"reference {c['id']}: the V11.22 file it was made with is now the approved content "
+                                 f"of the same registry asset {c_asset} (migration); the image is kept")
+                else:
+                    reasons.append(f"reference {c['id']} changed since this image was generated")
     if not reasons and old.get("message_sha256") != new["message_sha256"]:
         if old.get("agent_version") == new["agent_version"]:
             reasons.append("generation instructions changed")
@@ -8142,7 +11224,8 @@ def settle_records(folder, ep, story, plans, items, audit, statuses, transaction
         data = path.read_bytes()
         baseline = "owner" if a.owner else "adopted"
         completed[n] = completion_record(path.name, data, a.size, baseline,
-                                         expected_inputs(n, plans[n], items[n], current_ref_shas(folder, plans[n], statuses)))
+                                         expected_inputs(n, plans[n], items[n], current_ref_shas(folder, plans[n], statuses),
+                                                         ref_asset_ids(plans[n], statuses)))
         if rec is not None and rec.get("saved"):
             completed[n]["first_saved"] = rec["saved"]
         if a.approved_now:
@@ -8183,8 +11266,9 @@ def substitute_plan(ep, plan, ineligible, cache=None):
     key = frozenset(d for d in ineligible if d < plan.n)       # plans use earlier images only
     cache = {} if cache is None else cache
     if key not in cache:
-        items, details, cfg, episode, slug = ep.source
-        cache[key] = plan_episode(items, details, cfg, episode=episode, slug=slug, unavailable=key)[0]
+        items, details, cfg, episode, slug, selection = ep.source
+        cache[key] = plan_episode(items, details, cfg, episode=episode, slug=slug, unavailable=key,
+                                  selection=selection)[0]
     candidate = cache[key].get(plan.n)
     if candidate is None or candidate.blocked or set(candidate.deps) & set(ineligible):
         return None
@@ -8306,7 +11390,7 @@ def audit_outputs(folder, ep, plans, items, statuses=None, *, deep=None, resubmi
                     with suppress(OSError):
                         lib_shas[path] = sha256_bytes(Path(path).read_bytes())
                 ref_shas[ref.key] = lib_shas.get(path)
-        return input_differences(recorded, expected_inputs(n, plan, items[n], ref_shas))
+        return input_differences(recorded, expected_inputs(n, plan, items[n], ref_shas, ref_asset_ids(plan, statuses)))
 
     for n in sorted(items):
         key, dst = f"IMG-{n:02d}", output(folder, n)
@@ -8657,32 +11741,283 @@ def validate_reference_config(cfg):
         raise ValueError("config.json: wo_gali_ghost_aliases must be a list of non-empty phrases")
     design = cfg.get("thumbnail_design_map", {})
     if not isinstance(design, dict):
-        raise ValueError("config.json: thumbnail_design_map must map a design letter to a registered poster")
+        raise ValueError("config.json: thumbnail_design_map must map a design id to a registered poster")
     for letter, target in design.items():
         kind, value = resolve_token(str(target))
-        if not re.fullmatch(r"[A-Za-z]", str(letter)) or kind != "asset" or value not in POSTER_ASSETS:
+        if not DESIGN_ID_RE.fullmatch(str(letter).strip().upper()) or kind != "asset" or value not in POSTER_ASSETS:
             raise ValueError(f"config.json: thumbnail_design_map {letter!r}: {target!r} is not a registered poster")
+    cap = cfg.get("max_attachments", REGISTRY.default_max_attachments)
+    if not isinstance(cap, int) or isinstance(cap, bool) or not 1 <= cap <= 8:
+        raise ValueError("config.json: max_attachments must be an integer from 1 to 8 (above the default it applies "
+                         "only with recorded verification evidence)")
 
 
-def report_library(library):
-    print(f"\nFOLDER 1 - PERMANENT REFERENCE LIBRARY: {library.root}")
-    problem = library.directory_problem()
-    print("  Directory: " + (problem or "FOUND (read-only; never created, renamed or modified)"))
-    statuses = {}
-    for key, name in REFERENCE_ASSETS.items():
-        statuses[key] = library.check(key)
-        used = statuses[key].name if statuses[key].name != name else name
-        print(f"  {FOLDER1_SHORT[key]:<9} {key:<18} {used!r:<42} {statuses[key].describe()}")
-    return statuses
-
-
-def plan_story(path, cfg):
+def plan_story(path, cfg, selection=None):
     """Parse and route one story: (items, plans, ep)."""
     details = {}
     items = parse(path, details=details)
     plans, ep = plan_episode(items, details, cfg, episode=extract_episode_number(path.stem),
-                             slug=build_ep_slug(path.stem))
+                             slug=build_ep_slug(path.stem), selection=selection)
     return items, plans, ep
+
+
+# ── V11.23: per-story selection, reservation, capacity and routing source ──────────────────────────────────────────
+CAPACITY_REMEDY = "Verified higher capacity or explicitly approved revised continuity plan"
+
+
+def capacity_block(plan, capacity):
+    """Requirement 31: the exact CAPACITY_EXCEEDED diagnostic of a plan that needs more attachments than the verified
+    capacity, or ''. Nothing is ever truncated, dropped, substituted or split."""
+    if len(plan.refs) <= capacity:
+        return ""
+    over = plan.refs[capacity:]
+    roles = [f"{r.key}: {'; '.join(r.roles) or 'continuity'}" for r in over]
+    return ("STATUS: BLOCK_FOR_REVIEW / ERROR_CODE: CAPACITY_EXCEEDED / REQUIRED_REFERENCES: "
+            f"{len(plan.refs)} / VERIFIED_CAPACITY: {capacity} / MISSING_ROLES: {' | '.join(roles)} / "
+            f"ELIGIBLE_CANDIDATES: {', '.join(r.key for r in plan.refs)} / REMEDY: {CAPACITY_REMEDY}")
+
+
+def attachment_capacity(cfg, db=None, context=None, registry=None):
+    """(effective attachment capacity, explanation). The default is the registry's default_max_attachments (5). A
+    configured higher max_attachments (6, 7 or 8) applies only where the agent state holds verification evidence for
+    this exact context (browser, profile, account, interface, model, upload method) with at least that count and the
+    current verification revision; otherwise the default applies."""
+    reg = registry or REGISTRY
+    default = min(reg.default_max_attachments, DEFAULT_ATTACHMENT_CAPACITY)
+    configured = cfg.get("max_attachments", default)
+    if configured <= default:
+        return configured, (f"{configured} (registry default)" if "max_attachments" not in cfg else
+                            f"{configured} (config.json max_attachments)")
+    record = db.capability(context, configured) if db is not None and context is not None else None
+    if record is not None:
+        return configured, (f"{configured} (verified {record['verified_at']} with {record['tested_count']} ordered, "
+                            f"hash-verified attachments; revision {record['verification_revision']})")
+    return default, (f"{default} (config.json asks for {configured}, but no verification evidence exists for this "
+                     "browser, profile, account, interface, model and upload method at the current verification "
+                     f"revision {CAPABILITY_REVISION}; the default applies)")
+
+
+def recorded_selection(base, path, with_problem=False):
+    """(phase, design) the existing outputs of this story were made with, from its episode state: an approved
+    selection is adopted instead of regenerating finished images. V11.22 records name no phase: their ghost
+    references were the only ghost set, Phase 01. with_problem: also the reason they cannot be read (an unreadable
+    state file or two image folders), so nothing is reserved without them."""
+    folder, _, _, problem = resolve_episode_dir(base, path)
+    if problem or not folder.is_dir():
+        return (None, None, problem or "") if with_problem else (None, None)
+    try:
+        state = load_routing_state(folder) or {}
+    except StateFileError as exc:
+        return (None, None, f"the existing outputs' state cannot be read ({short_err(exc)})") if with_problem \
+            else (None, None)
+    selection = state.get("selection") if isinstance(state.get("selection"), dict) else {}
+    phase, design = selection.get("phase"), None
+    for record in (state.get("completed") or {}).values():
+        if not isinstance(record, dict) or not (folder / Path(str(record.get("file", ""))).name).is_file():
+            continue
+        inputs = record.get("inputs") if isinstance(record.get("inputs"), dict) else {}
+        if inputs.get("thumbnail_design"):
+            design = str(inputs["thumbnail_design"])
+        if phase is None and any(isinstance(r, dict) and r.get("id") in GHOST_ASSETS
+                                 for r in inputs.get("references") or []):
+            phase = inputs.get("ghost_phase") or "P01"
+    return (phase, design, "") if with_problem else (phase, design)
+
+
+def selection_of(handoff):
+    """The planner's selection dict from a reservation handoff (or a simulated one)."""
+    return {"phase": handoff["selected_phase"], "identity": handoff["selected_identity"],
+            "phase_mode": handoff["phase_mode"], "design": handoff["selected_thumbnail_design"],
+            "design_mode": handoff["design_mode"], "excluded_designs": list(handoff["excluded_designs"]),
+            "reservation_id": handoff["reservation_id"], "reasons": dict(handoff.get("selection_reasons") or {}),
+            "status": handoff.get("status", "")}
+
+
+def _story_requests(meta, ep0, cli_phase=None, cli_design=None):
+    """(phase request, design request, excluded designs, problems) of one story: the command line, the owner's
+    metadata lines, then the thumbnail prompt's own explicit design request and prohibitions."""
+    problems = []
+    phase = cli_phase or meta.get("ghost_phase") or None
+    if phase is not None and not PHASE_ID_RE.fullmatch(phase):
+        problems.append(f"Ghost Phase {phase!r} is not a phase identifier such as P03")
+    requested, prohibited = story_design_requests(ep0)
+    design = cli_design or meta.get("thumbnail_design") or None
+    if design is not None and requested and requested != [design]:
+        problems.append(f"the story metadata reserves Thumbnail Design {design}, but the thumbnail prompt asks for "
+                        f"{', '.join(requested)}")
+    if design is None and len(requested) == 1:
+        design = requested[0]
+    return phase, design, prohibited, problems
+
+
+def route_story(base, path, cfg, library, db, *, reserve_now=False, phase_request=None, design_request=None,
+                revise=False, history=None, capacity=None, routing=None, exclude=()):
+    """Parse, select and plan one story: (items, plans, ep). The ghost phase and thumbnail design come from the story's
+    ACTIVE reservation; without one the dry run simulates the least-recently-used choice (nothing is written) and the
+    live run reserves it atomically before the first image (reserve_now). ep.identity, ep.handoff, ep.selection,
+    ep.library (bound to the story's phase) and ep.selection_problem are set. A selection problem blocks every image
+    that needs a ghost view or a poster, with the exact diagnostic; nothing is substituted. history (dry run of a
+    batch): the usage history the simulation reads and extends, so a batch is simulated the way the live run reserves
+    it, one story after another."""
+    raw = path.read_bytes()
+    text = raw.decode("utf-8-sig", errors="replace")
+    details = {}
+    items = parse(path, details=details)
+    episode, slug = extract_episode_number(path.stem), build_ep_slug(path.stem)
+    identity = story_identity(path, raw)
+    meta = story_metadata(text)
+    plans0, ep0 = plan_episode(items, details, cfg, episode, slug)       # what the story itself asks for
+    phase_req, design_req, excluded, problems = _story_requests(meta, ep0, phase_request, design_request)
+    excluded = list(dict.fromkeys(list(excluded) + [str(d).strip().upper() for d in exclude]))
+    ghost_needed = any(set(p.assets) & set(GHOST_ASSETS) for p in plans0.values())
+    thumbnail_needed = bool(ep0.thumbs)
+    existing_phase, existing_design, unreadable = recorded_selection(base, path, with_problem=True)
+    if unreadable and reserve_now:
+        problems.append(f"nothing is reserved while {unreadable}; repair it first (existing approved outputs keep the "
+                        "phase and design they were made with)")
+    statuses = library.all_statuses()
+    kwargs = dict(phase_request=phase_req, design_request=design_req, excluded=excluded, ghost_needed=ghost_needed,
+                  thumbnail_needed=thumbnail_needed, existing_phase=None if phase_req else existing_phase,
+                  existing_design=None if design_req else existing_design)
+    handoff = None
+    # F-20: only the reservation of the story's current Artwork UID applies, in the dry run and in the live run alike;
+    # an earlier reservation of this story under another Artwork UID is reported, never used.
+    previous = db.story_reservation(identity.story_uid)
+    notes = [f"the Artwork UID of this story changed from {previous['artwork_uid']} (reservation "
+             f"{previous['reservation_id']}) to {identity.artwork_uid}: only the selection of {identity.artwork_uid} "
+             "applies (its active reservation, or a new one reserved before the first image)"
+             for _ in [0] if previous is not None and previous["artwork_uid"] != identity.artwork_uid]
+    if not problems:
+        try:
+            if reserve_now:
+                handoff = reserve(db, library, identity, statuses, revise=revise, **kwargs)
+            else:
+                row = db.active_reservation(identity.artwork_uid)
+                if row is not None:
+                    handoff = reservation_handoff(row, identity=identity)
+                    problems += reservation_conflicts(handoff, library, statuses, kwargs)
+                else:
+                    handoff, chosen = simulate_selection(library, identity, statuses,
+                                                         db.history() if history is None else history, **kwargs)
+                    if history is not None:
+                        seq = max((r["seq"] for r in history), default=0)
+                        for kind, value in (("PHASE", chosen["phase"]), ("DESIGN", chosen["design"])):
+                            if value:
+                                seq += 1
+                                history.append({"kind": kind, "asset": value, "reservation_id": "SIMULATED",
+                                                "seq": seq})
+            if reserve_now:
+                problems += reservation_conflicts(handoff, library, statuses, kwargs)
+            # F-05: an automatic reservation never overrides what existing approved outputs were made with.
+            if handoff is not None and not str(handoff.get("status", "")).startswith("SIMULATED"):
+                problems += [why for want, got, mode, what in (
+                    (existing_design, handoff["selected_thumbnail_design"], handoff["design_mode"], "Design"),
+                    (existing_phase, handoff["selected_phase"], handoff["phase_mode"], "Ghost Phase"))
+                    if want and got and want != got and mode == "AUTO"
+                    for why in [f"existing approved outputs were made with {what} {want}, but the automatic "
+                                f"reservation {handoff['reservation_id']} holds {what} {got}; nothing is regenerated "
+                                "silently: revise the reservation explicitly (--reserve --revise)"]]
+        except SelectionError as exc:
+            problems.append(str(exc))
+    named = meta.get("reservation_id")
+    if handoff is not None and named and named != handoff["reservation_id"]:
+        problems.append(f"the story names Reservation ID {named}, but the active reservation of {identity.artwork_uid} "
+                        f"is {handoff['reservation_id']}")
+    if problems or handoff is None:
+        selection = {"phase": None, "identity": None, "phase_mode": "NONE", "design": None, "design_mode": "AUTO",
+                     "excluded_designs": excluded, "reservation_id": "NONE", "reasons": {}, "status": "BLOCKED"}
+    else:
+        selection = selection_of(handoff)
+    plans, ep = plan_episode(items, details, cfg, episode, slug, selection=selection)
+    ep.identity, ep.handoff, ep.selection_problem = identity, handoff, "; ".join(problems)
+    ep.selection_notes = notes
+    ep.library = library.for_phase(selection["phase"])
+    ep.raw = raw
+    ep.routing, ep.manifest = "LEGACY", None
+    capacity = DEFAULT_ATTACHMENT_CAPACITY if capacity is None else capacity
+    ep.capacity = capacity
+    for plan in plans.values():
+        if ep.selection_problem and (set(plan.assets) & set(GHOST_ASSETS) or plan.thumbnail):
+            plan.blocked.append(f"ghost phase / thumbnail design selection: {ep.selection_problem}")
+        elif not ep.selection_problem and selection["phase"] is None and set(plan.assets) & set(GHOST_ASSETS):
+            plan.blocked.append(f"this image needs the WO GALI ghost views, but reservation "
+                                f"{selection['reservation_id']} holds no ghost phase; nothing is substituted: revise "
+                                "the reservation explicitly (--reserve --revise)")
+    intent_path, manifest_path = story_sidecars(path)
+    if routing != "legacy" and (intent_path.exists() or manifest_path.exists() or meta.get("reservation_id") or
+                                db.in_manifest_workflow(identity.story_uid)):
+        # Requirement 29: a story in the manifest workflow is routed by its approved manifest or not at all; a
+        # missing, broken, stale or unapproved manifest never falls back to reading the prose.
+        geometries = {n: p.geometry for n, p in plans.items()}
+        try:
+            if handoff is None or ep.selection_problem:
+                raise ManifestError(f"no usable reservation: {ep.selection_problem or 'none'}")
+            approval = db.manifest_approval(identity.story_uid, identity.revision)
+            manifest, blocks = check_manifest(read_regular(manifest_path), read_regular(intent_path), raw, items,
+                                              handoff, ep.library, ep.library.usable_statuses(), capacity, geometries,
+                                              approval["manifest_sha256"] if approval else None)
+            legacy_plans = plans
+            plans = manifest_plans(manifest, blocks, items, ep)
+            ep.routing, ep.manifest = "MANIFEST", manifest
+            for n, plan in plans.items():
+                excluded = set(getattr(legacy_plans.get(n), "exclusions", []) or [])
+                for ref in plan.refs:
+                    ident = ("image", ref.image) if ref.image is not None else ("asset", ref.asset)
+                    if ident in excluded:
+                        plan.blocked.append(f"the manifest attaches {ref.key}, which the story's REF/EXCLUDE lines "
+                                            "exclude for this image; correct the intent or the story")
+        except (ManifestError, OSError, ValueError) as exc:
+            ep.routing = "MANIFEST (BLOCKED)"
+            blocked = {}
+            for n, old in plans.items():
+                plan = RefPlan(n, old.thumbnail)
+                plan.rule, plan.category, plan.origin = old.rule, "BLOCK_FOR_REVIEW", "MANIFEST"
+                plan.geometry, plan.peer_geometry, plan.text_mode = old.geometry, old.peer_geometry, old.text_mode
+                plan.blocked.append(f"routing manifest: {exc}")
+                blocked[n] = plan
+            plans = blocked
+    for plan in plans.values():
+        why = capacity_block(plan, capacity)
+        if why:
+            plan.blocked.append(why)
+    return items, plans, ep
+
+
+def story_sidecars(path):
+    """(writer intent file, routing manifest file) beside a story: STORY_41_Slug.intent.json and .routing.json."""
+    path = Path(path)
+    return path.with_name(path.stem + INTENT_SUFFIX), path.with_name(path.stem + MANIFEST_SUFFIX)
+
+
+def read_regular(path):
+    """The bytes of a plain regular file (no link, junction, alternate stream or directory)."""
+    path = Path(path)
+    if not path.exists():
+        raise ManifestError(f"{path.name} is missing")
+    problem = unsafe_path_problem(path, path.parent)
+    if problem:
+        raise ManifestError(f"{path.name}: {problem}")
+    return path.read_bytes()
+
+
+def reservation_conflicts(handoff, library, statuses, request):
+    """Why an existing reservation cannot serve the story as it is now (dry run; the live run's reserve() raises the
+    same conflicts): an owner request that differs, a now-prohibited design, an asset that is no longer usable."""
+    out = []
+    if request["phase_request"] and request["phase_request"] != handoff["selected_phase"]:
+        out.append(f"the story asks for Ghost Phase {request['phase_request']}, but reservation "
+                   f"{handoff['reservation_id']} holds {handoff['selected_phase']}; revise it explicitly "
+                   "(--reserve --revise)")
+    if request["design_request"] and request["design_request"] != handoff["selected_thumbnail_design"]:
+        out.append(f"the story asks for Thumbnail Design {request['design_request']}, but reservation "
+                   f"{handoff['reservation_id']} holds {handoff['selected_thumbnail_design']}; revise it explicitly "
+                   "(--reserve --revise)")
+    if handoff["selected_thumbnail_design"] in request["excluded"]:
+        out.append(f"reserved Design {handoff['selected_thumbnail_design']} is now prohibited by the story; another "
+                   "design is never substituted: revise the reservation explicitly (--reserve --revise)")
+    # A reserved phase or design that is not usable now (a missing or unapproved file) is reported per image as a
+    # missing permanent reference; it is never replaced.
+    return out
 
 
 def report_plans(base, path, items, plans, ep, statuses, routing_json=False, resubmit=(), approve=()):
@@ -8694,6 +12029,8 @@ def report_plans(base, path, items, plans, ep, statuses, routing_json=False, res
     for note in notes:
         print(f"  Note: {note}")
     problems = [f"EP {ep_no}: {dir_problem}"] if dir_problem else []
+    for line in selection_lines(ep):
+        print("  " + line)
     # The same inventory decision as the live run (read-only). Without Pillow only standard-library checks run,
     # so a passing image is PROVISIONAL instead of guaranteed.
     deep = pillow_available()
@@ -8755,6 +12092,7 @@ def report_plans(base, path, items, plans, ep, statuses, routing_json=False, res
                 print(f"      Evidence: {' | '.join(ref.evidence)}")
         print(f"    Total References: {len(plan.refs)}")
         print(f"    Dependency Status: {status}")
+        print(f"    Decision: {decision_status(status)}")
         for note in plan.notes:
             print(f"    Note: {note}")
         for why in (blocks.get(n, []) if n not in done else plan.blocked):
@@ -8770,6 +12108,29 @@ def report_plans(base, path, items, plans, ep, statuses, routing_json=False, res
             print(json.dumps(routing_record(plans[n], ep, items[n], status, statuses, blocks.get(n)),
                              ensure_ascii=False))
     return problems
+
+
+def selection_lines(ep):
+    """The story identity, reservation and selection lines of the dry-run report (Requirements 12, 13, 24)."""
+    identity = getattr(ep, "identity", None)
+    selection = getattr(ep, "selection", None) or {}
+    if identity is None:
+        return []
+    reasons = selection.get("reasons") or {}
+    out = [f"STORY IDENTITY: story_uid {identity.story_uid} | artwork_uid {identity.artwork_uid} | revision "
+           f"{identity.revision} | language {identity.language} ({identity.source})",
+           f"SELECTION ({selection.get('status') or 'NONE'}, reservation {selection.get('reservation_id')}): ghost phase "
+           f"{selection.get('phase') or 'none'} ({selection.get('phase_mode')}" +
+           (f", {reasons['phase']}" if reasons.get("phase") else "") + f") identity {selection.get('identity') or '-'} | "
+           f"thumbnail design {selection.get('design') or 'none'} ({selection.get('design_mode')}" +
+           (f", {reasons['design']}" if reasons.get("design") else "") + ") | excluded designs "
+           f"{', '.join(selection.get('excluded_designs') or []) or 'none'}",
+           f"ROUTING SOURCE: {getattr(ep, 'routing', 'LEGACY')} | attachment capacity "
+           f"{getattr(ep, 'capacity', DEFAULT_ATTACHMENT_CAPACITY)}"]
+    out += [f"SELECTION NOTE: {note}" for note in getattr(ep, "selection_notes", None) or []]
+    if getattr(ep, "selection_problem", ""):
+        out.append(f"SELECTION BLOCKED (BLOCK_FOR_REVIEW): {ep.selection_problem}")
+    return out
 
 
 def clear_transactions(folder, images):
@@ -8789,9 +12150,11 @@ def preflight(base, batch, library, resubmit=None, approve=None):
     """Show every routing manifest, then stop before browser startup on any unresolvable reference, any earlier
     submission without a saved result, any owner image that cannot be used, or any image that would need a kept
     image that is not eligible as a reference."""
-    problems, needed, audits, used = [], set(), {}, {}
-    statuses = library.statuses()
+    problems, audits, used, needs = [], {}, {}, {}
     for path, items, plans, ep in batch:
+        lib = episode_library(ep, library)
+        statuses = lib.statuses()
+        needed = set()
         folder, layout, notes, dir_problem = resolve_episode_dir(base, path)
         ep_no = extract_episode_number(path.stem)
         if dir_problem:
@@ -8814,11 +12177,13 @@ def preflight(base, batch, library, resubmit=None, approve=None):
             if audit[n].state in ("UNRESOLVED", "BLOCKED"):
                 problems += [f"EP {ep_no} IMG-{n:02d} {audit[n].state}: {why}" for why in audit[n].reasons]
             needed.update(plans[n].assets)
-    if needed:
-        problem = library.directory_problem()
-        problems += [problem] if problem else library.verify(sorted(needed))
-    statuses = library.statuses()
+        if needed:
+            problem = lib.directory_problem()
+            problems += [problem] if problem else [f"EP {ep_no}: {p}" for p in lib.verify(sorted(needed))]
+        needs[path] = (lib, needed)
     for path, items, _, ep in batch:
+        lib, needed = needs[path]
+        statuses = lib.statuses()
         folder, layout, _, _ = resolve_episode_dir(base, path)
         audit = audits[path]
         plans, ineligible = used[path]
@@ -8829,18 +12194,35 @@ def preflight(base, batch, library, resubmit=None, approve=None):
             log("  " + line)
     if problems:
         raise ValueError("Batch stopped before browser startup. Reference problems:\n" + "\n".join(problems))
-    if needed:
-        log(f"Permanent references verified ({len(needed)}): " +
-            ", ".join(library.verified[k].name for k in sorted(needed)))
+    for path, (lib, needed) in needs.items():
+        if needed:
+            log(f"EP {extract_episode_number(path.stem)} permanent references verified (phase {lib.phase}, "
+                f"{len(needed)}): " + ", ".join(lib.verified[k].name for k in sorted(needed)))
 
 
-async def live(base, plans, profile=None, library=None, resubmit=None, approve=None):
-    cfg = load_config(base / "config.json")
-    default_profile = (base / cfg["brave_chatgpt_profile_dir"]).resolve()
-    selected = base / "brave_profiles" / profile if profile else default_profile
-    if profile and (selected.is_symlink() or selected.is_junction()):
-        raise ValueError("Named Brave profile must be a distinct directory")
-    cfg["brave_chatgpt_profile_dir"] = str(selected.resolve())
+def _state_write(base, method, *args):
+    """F-21: one state write on its own connection, for a worker thread (asyncio.to_thread): a busy database (up to its
+    30 s timeout) never stalls the event loop and both tabs, and no sqlite connection is shared between threads."""
+    db = StateDB(base)
+    try:
+        return getattr(db, method)(*args)
+    finally:
+        db.close()
+
+
+async def _heartbeat(db, job, owner, lock):
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if not await asyncio.to_thread(_state_write, db.path.parent, "heartbeat", job, owner):
+                lock["lost"] = True
+                log(f"{job}: the job lock was taken over by another Agent 2 process; nothing more is sent")
+        except Exception as exc:                       # a busy database is retried at the next beat
+            log(f"{job}: job lock heartbeat failed ({short_err(exc)})")
+
+
+async def live(base, plans, profile=None, library=None, resubmit=None, approve=None, db=None, capacity=None):
+    cfg, default_profile, selected = resolve_profile_cfg(base, load_config(base / "config.json"), profile)
     for field in ("composer_wait_sec", "generation_timeout_sec"):
         if not 0 < float(cfg[field]) < float("inf"):
             raise ValueError(f"Invalid {field}")
@@ -8852,6 +12234,7 @@ async def live(base, plans, profile=None, library=None, resubmit=None, approve=N
     log(f"Folder 1 permanent reference library: {library.root}")
     pages = []
     cooldown = Cooldown()
+    context_facts = capability_context(cfg)
     async with AsyncExitStack() as stack:
         context = None
         for path, items, refplans, ep in plans:
@@ -8859,50 +12242,318 @@ async def live(base, plans, profile=None, library=None, resubmit=None, approve=N
             log(f"Folder 2 current episode images: {folder}")
             story = dict(story_md_name=path.name, story_topic=extract_story_topic_name(path))
             ep_no = extract_episode_number(path.stem)
-            again = (resubmit or {}).get(ep_no, ())
-            for key in await asyncio.to_thread(clear_transactions, folder, again):
-                log(f"{key}: --resubmit given; its unresolved earlier submission is cleared and one new generation "
-                    "is allowed")
-            # No early return before the input check: a fully populated folder is still audited.
-            statuses = await asyncio.to_thread(library.statuses)
-            approved = (approve or {}).get(ep_no, ())
-            scan = await asyncio.to_thread(audit_outputs, folder, ep, refplans, items, statuses, deep=True,
-                                           approve=approved)
-            for n in sorted(approved):
-                log(f"IMG-{n:02d}: " + approval_line(n, scan.get(n), scan, ep_no))
-            if all(a.done for a in scan.values()):
-                report_audit(folder, scan)
-                # Every image is saved and verified, so no submission of this episode is unresolved any more. Images
-                # made from an alternative validated anchor are recorded with the plan they were made from.
-                await asyncio.to_thread(settle_records, folder, ep, story, eligible_plans(ep, refplans, scan)[0], items,
-                                        scan, statuses, {})
-                kept = sum(1 for a in scan.values() if a.state == "KEPT")
-                log(f"{folder.name}: all {len(items)} present and checked against the current inputs"
-                    + (f" ({kept} kept unchanged with the differences reported above)" if kept else "") + ", skipped")
-                continue
-            if context is None:
-                from playwright.async_api import async_playwright
-                p = await stack.enter_async_context(async_playwright())
-                context = await connect(p, cfg, default_profile, bool(profile))
-                first = await context.new_page()
-                await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
-                await asyncio.to_thread(input, "TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
-                pages = [first, await context.new_page()]
-            for i, page in enumerate(pages):
-                if page.is_closed():
-                    pages[i] = await context.new_page()
-            await asyncio.gather(*(page.goto(HOME, wait_until="domcontentloaded", timeout=60000) for page in pages))
-            await pages[0].bring_to_front()
-            log("TAB-1 and TAB-2 opened in the same Brave context.")
-            await episode(context, cfg, folder, items, cooldown, pages, preloaded=True, scan=scan,
-                          plans=refplans, library=library, ep=ep, story=story, resubmit=again, approve=approved)
-            log(f"Complete: {folder.name} ({len(items)} saved and checked)")
+            # V11.23: the episode job lock is held before its transactions are cleared, its outputs are audited or
+            # anything is sent; a lock taken over as stale is reported and never authorizes a resend, and a process
+            # whose lock was taken over stops before its next Send.
+            job, owner, lock = f"EPISODE:{folder.resolve()}", uuid.uuid4().hex, {"lost": False}
+            if db is not None and db.acquire_job(job, owner):
+                log(f"{folder.name}: took over a stale job lock (no heartbeat for {JOB_LOCK_STALE_SEC} s); its "
+                    "transactions still decide what may be sent, nothing is resent")
+            beat = asyncio.create_task(_heartbeat(db, job, owner, lock)) if db is not None else None
+            try:
+                again = (resubmit or {}).get(ep_no, ())
+                for key in await asyncio.to_thread(clear_transactions, folder, again):
+                    log(f"{key}: --resubmit given; its unresolved earlier submission is cleared and one new "
+                        "generation is allowed")
+                # No early return before the input check: a fully populated folder is still audited.
+                lib = episode_library(ep, library)
+                statuses = await asyncio.to_thread(lib.statuses)
+                approved = (approve or {}).get(ep_no, ())
+                scan = await asyncio.to_thread(audit_outputs, folder, ep, refplans, items, statuses, deep=True,
+                                               approve=approved)
+                for n in sorted(approved):
+                    log(f"IMG-{n:02d}: " + approval_line(n, scan.get(n), scan, ep_no))
+                if all(a.done for a in scan.values()):
+                    report_audit(folder, scan)
+                    # Every image is saved and verified, so no submission of this episode is unresolved any more.
+                    # Images made from an alternative validated anchor are recorded with the plan they were made from.
+                    await asyncio.to_thread(settle_records, folder, ep, story, eligible_plans(ep, refplans, scan)[0],
+                                            items, scan, statuses, {})
+                    kept = sum(1 for a in scan.values() if a.state == "KEPT")
+                    log(f"{folder.name}: all {len(items)} present and checked against the current inputs"
+                        + (f" ({kept} kept unchanged with the differences reported above)" if kept else "") +
+                        ", skipped")
+                    continue
+                if context is None:
+                    from playwright.async_api import async_playwright
+                    p = await stack.enter_async_context(async_playwright())
+                    context = await connect(p, cfg, default_profile, bool(profile))
+                    first = await context.new_page()
+                    await first.goto(HOME, wait_until="domcontentloaded", timeout=60000)
+                    await asyncio.to_thread(input, "TAB-1: verify Brave profile and ChatGPT login, then press ENTER "
+                                                   "here. ")
+                    pages = [first, await context.new_page()]
+                for i, page in enumerate(pages):
+                    if page.is_closed():
+                        pages[i] = await context.new_page()
+                await asyncio.gather(*(page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
+                                       for page in pages))
+                await pages[0].bring_to_front()
+                log("TAB-1 and TAB-2 opened in the same Brave context.")
+
+                def evidence(k, folder=folder):
+                    # Attachment-capacity evidence after byte-verified ordered previews; never fatal for the request.
+                    # F-21: written in a worker thread on its own connection (awaited before the episode ends).
+                    def write():
+                        try:
+                            _state_write(db.path.parent, "record_capability", context_facts, k,
+                                         f"{k} ordered attachments verified by preview bytes in {folder.name}")
+                        except Exception as exc:
+                            log(f"capacity evidence not recorded ({short_err(exc)})")
+                    writes.append(asyncio.get_running_loop().run_in_executor(None, write))
+                writes = []
+                try:
+                    await episode(context, cfg, folder, items, cooldown, pages, preloaded=True, scan=scan,
+                                  plans=refplans, library=lib, ep=ep, story=story, resubmit=again, approve=approved,
+                                  capacity=capacity, on_verified=evidence if db is not None else None,
+                                  alive=lambda lock=lock: not lock["lost"])
+                finally:
+                    if writes:
+                        await asyncio.gather(*writes, return_exceptions=True)
+                log(f"Complete: {folder.name} ({len(items)} saved and checked)")
+            finally:
+                if beat is not None:
+                    beat.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await beat
+                if db is not None:
+                    with suppress(Exception):
+                        db.release_job(job, owner)
+
+
+REGISTRY = None
+install_registry(Registry(DEFAULT_REGISTRY))
+EP_IMG_RE = re.compile(r"\s*0*([0-9]+)\s*:\s*(?:IMG[-_]?)?0*([0-9]+)\s*", re.I)
+
+
+def parse_ep_img(item):
+    """'40:19', '1000:IMG-19', '10000:7' -> (episode, image) or None. Any episode number (no fixed width)."""
+    m = EP_IMG_RE.fullmatch(item)
+    if not m or not m[1] or not m[2] or int(m[1]) < 1 or not 1 <= int(m[2]) <= 99:
+        return None
+    return int(m[1]), int(m[2])
+
+
+def resolve_profile_cfg(base, cfg, profile=None):
+    """cfg with brave_chatgpt_profile_dir resolved exactly as the live run uses it (a named profile included), so
+    capacity evidence is recorded and looked up under one context."""
+    cfg = dict(cfg)
+    default_profile = (Path(base) / cfg["brave_chatgpt_profile_dir"]).resolve()
+    selected = Path(base) / "brave_profiles" / profile if profile else default_profile
+    if profile and (selected.is_symlink() or selected.is_junction()):
+        raise ValueError("Named Brave profile must be a distinct directory")
+    cfg["brave_chatgpt_profile_dir"] = str(selected.resolve())
+    return cfg, default_profile, selected
+
+
+def capability_context(cfg):
+    """The context attachment-capacity evidence is valid for (Requirement 20)."""
+    return {"browser": Path(str(cfg.get("brave_executable_path", "brave"))).name.casefold(),
+            "profile": str(cfg.get("brave_chatgpt_profile_dir", "")), "account": str(cfg.get("chatgpt_account",
+                                                                                              "unspecified")),
+            "interface": urlsplit(str(cfg.get("chatgpt_url", HOME))).netloc or "chatgpt.com",
+            "model": str(cfg.get("chatgpt_model", "unspecified")),
+            "upload_method": "playwright file payloads (scoped input or file chooser), byte-verified previews",
+            "verification_revision": CAPABILITY_REVISION}
+
+
+def report_inventory(library, out=print):
+    """Requirement 27 inventory: every registered phase view and design with its registered, approved, verified and
+    enabled state, the files found for it, Phase 01's V11.22 aliases, and unregistered images in Folder 1 (never
+    used)."""
+    reg = library.registry
+    every = library.all_statuses()
+    out(f"\nFOLDER 1 - PERMANENT REFERENCE REGISTRY {reg.source} (schema {REGISTRY_SCHEMA_VERSION}, revision "
+        f"{reg.revision}): {library.root}")
+    problem = library.directory_problem()
+    out("  Directory: " + (problem or "FOUND (read-only; never created, renamed or modified)"))
+    claimed = set()
+    for pid, p in reg.phases.items():
+        active, problems = library.phase_state(pid, every)
+        out(f"  PHASE {pid} identity {p['identity']}: registered, {'enabled' if p['enabled'] else 'not enabled'}, "
+            f"{'ACTIVE' if active else 'NOT ACTIVE'}" + ("" if active or not p["enabled"] else
+                                                           f" ({'; '.join(problems)})"))
+        for view in GHOST_VIEWS:
+            a = p["views"][view]
+            s = every[a.asset_id]
+            claimed.update(e for e, _ in library.candidates(a))
+            approved = "approved" if library.approved_variants(a) else "no approved variant"
+            out(f"    {a.asset_id:<9} {VIEW_TITLE[view]:<15} {a.file!r} aliases {a.aliases or '-'} | {approved} | "
+                f"{s.state}: {s.describe() if s.ok else s.reason}")
+    for d, a in reg.designs.items():
+        s = every[a.asset_id]
+        ok, problems = library.design_state(d, every)
+        claimed.update(e for e, _ in library.candidates(a))
+        approved = "approved" if library.approved_variants(a) else "no approved variant"
+        out(f"  DESIGN {d:<3} rating {a.rating or '-':<4} {a.file!r} | {'enabled' if a.enabled else 'not enabled'}, "
+            f"{approved} | {'USABLE' if ok else 'NOT USABLE'} | {s.state}: {s.describe() if s.ok else s.reason}")
+    listing = library.listing(library.root)
+    if listing is not None:
+        loose = sorted(e for e in listing[0] if _stem_ext(e)[1] in REGISTRY_FORMATS and e not in claimed)
+        if loose:
+            out("  Unregistered images in Folder 1 (never uploaded): " + " | ".join(loose))
+    return every
+
+
+def report_library(library):
+    """The dry run's Folder 1 report: the full registry inventory, then the plan keys of the default phase."""
+    report_inventory(library)
+    return library.statuses()
+
+
+def _story_for(base, value):
+    found = discover(base, value)
+    if len(found) != 1:
+        raise ValueError(f"{value!r} selects {len(found)} stories; name exactly one episode")
+    return found[0]
+
+
+def cmd_reserve(base, cfg, opt, library):
+    """--reserve: reserve (or reuse) the ghost phase and thumbnail design before the writer writes the prompts, and
+    print the machine-readable writer handoff (Requirement 13)."""
+    db = StateDB(base)
+    try:
+        statuses = library.all_statuses()
+        if opt.selector:
+            handoffs = []
+            for path in discover(base, opt.selector):
+                _, _, ep = route_story(base, path, cfg, library, db, reserve_now=True, phase_request=opt.phase,
+                                       design_request=opt.design, revise=opt.revise, exclude=opt.exclude_design,
+                                       routing="legacy")
+                if ep.selection_problem:
+                    raise SelectionError(f"{path.name}: {ep.selection_problem}")
+                handoffs.append(ep.handoff)
+            # one story: its handoff object; several: one JSON array of handoffs
+            print(json.dumps(handoffs[0] if len(handoffs) == 1 else handoffs, ensure_ascii=False, indent=2,
+                             sort_keys=True))
+            return
+        if not opt.story_uid or not opt.episode or not opt.language:
+            raise ValueError("--reserve without a story selector needs --story-uid, --episode and --language")
+        identity = StoryIdentity(opt.story_uid, opt.artwork_uid or opt.story_uid, opt.revision, opt.language,
+                                 "writer", opt.episode, "", "")
+        for what, value in (("--story-uid", identity.story_uid), ("--artwork-uid", identity.artwork_uid),
+                            ("--language", identity.language)):
+            if not ID_RE.fullmatch(value):
+                raise ValueError(f"{what} {value!r} is not a valid identifier ({ID_PATTERN})")
+        if not re.fullmatch(r"[1-9][0-9]*", str(opt.episode)):
+            raise ValueError("--episode must be a positive decimal number")
+        handoff = reserve(db, library, identity, statuses, phase_request=opt.phase, design_request=opt.design,
+                          excluded=opt.exclude_design, ghost_needed=not opt.no_ghost_phase, thumbnail_needed=True,
+                          revise=opt.revise)
+        print(json.dumps(handoff, ensure_ascii=False, indent=2, sort_keys=True))
+    finally:
+        db.close()
+
+
+def cmd_approve_asset(base, opt, library):
+    """--approve-asset ASSET_ID: the owner approves the exact content of one local file for one registry asset (for
+    example a PNG export of an approved WEBP). The file is fully decoded first; only its SHA-256, format and size are
+    recorded. Nothing is renamed, moved, converted or rewritten."""
+    asset = library.registry.assets.get(opt.approve_asset)
+    if asset is None:
+        raise ValueError(f"--approve-asset {opt.approve_asset!r}: not a registry asset id (for example P01.G01 or "
+                         f"DESIGN.A): {', '.join(library.registry.assets)}")
+    found = [e for e, _ in library.candidates(asset)]
+    if opt.asset_file:
+        found = [e for e in found if e == opt.asset_file]
+    if len(found) != 1:
+        raise ValueError(f"--approve-asset {asset.asset_id}: {len(found)} candidate files "
+                         f"({', '.join(found) or 'none'}); name exactly one with --asset-file")
+    path = library.asset_dir(asset) / found[0]
+    problem = unsafe_path_problem(path, library.asset_dir(asset))
+    data = path.read_bytes()
+    bad, head = ReferenceLibrary.integrity_problem(found[0], data)
+    problem = problem or bad or decode_reference(data, head[0], head[1], head[2])
+    if problem:
+        raise ValueError(f"--approve-asset {asset.asset_id}: {found[0]} cannot be approved: {problem}")
+    sha = hashlib.sha256(data).hexdigest()
+    db = StateDB(base)
+    try:
+        db.approve_asset(asset.asset_id, sha, head[1], head[2], head[0],
+                         f"owner --approve-asset {asset.asset_id} {found[0]} ({_now()})")
+    finally:
+        db.close()
+    print(f"APPROVED {asset.asset_id}: {found[0]} {head[0]} {head[1]}x{head[2]} sha256 {sha}")
+
+
+async def run_probe(base, count, profile=None):
+    """--probe-capacity N: verify on the owner's Brave profile and ChatGPT account that one composer accepts N
+    ordered attachments (byte-verified previews), record that evidence for this exact context, and send nothing."""
+    cfg, default_profile, selected = resolve_profile_cfg(base, load_config(base / "config.json"), profile)
+    context_facts = capability_context(cfg)
+    db = StateDB(base)
+    try:
+        from playwright.async_api import async_playwright
+        async with async_playwright() as p:
+            context = await connect(p, cfg, default_profile, bool(profile))
+            page = await context.new_page()
+            await page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
+            await asyncio.to_thread(input, "TAB-1: verify Brave profile and ChatGPT login, then press ENTER here. ")
+            slot = Slot(page, 1, cfg, asyncio.Lock(), Cooldown())
+            slot.preloaded = True
+            await slot.probe(count, lambda k: db.record_capability(
+                context_facts, k, f"--probe-capacity {k}: {k} probe images attached in order, previews verified by "
+                                  "their bytes, composer cleared, nothing sent"))
+            with suppress(Exception):
+                await page.close()
+        print(f"ATTACHMENT CAPACITY {count} VERIFIED for {canonical_json(context_facts).decode('utf-8')}")
+    finally:
+        db.close()
+
+
+def cmd_manifest(base, cfg, opt, library):
+    """--intent-template / --build-manifest / --approve-manifest for one story (Requirements 14 and 29)."""
+    path = _story_for(base, opt.intent_template or opt.build_manifest or opt.approve_manifest)
+    db = StateDB(base, readonly=bool(opt.intent_template))
+    try:
+        # The manifest commands never reserve: the intent binds the reservation the prompts were written for.
+        items, plans, ep = route_story(base, path, cfg, library, db, routing="legacy")
+        if ep.selection_problem:
+            raise SelectionError(f"{path.name}: {ep.selection_problem}")
+        if ep.handoff is None or ep.handoff.get("status") != "ACTIVE":
+            raise SelectionError(f"{path.name}: no ACTIVE reservation yet; run --reserve first (the intent binds the "
+                                 "reservation the prompts were written for)")
+        geometries = {n: p.geometry for n, p in plans.items()}
+        if opt.intent_template:
+            print(json.dumps(intent_template(path, ep.raw, items, ep.identity, ep.handoff, geometries),
+                             ensure_ascii=False, indent=2))
+            return
+        intent_path, manifest_path = story_sidecars(path)
+        capacity = attachment_capacity(cfg, db, capability_context(resolve_profile_cfg(base, cfg, opt.profile)[0]))[0]
+        manifest, blocks = build_manifest(intent_path.read_bytes(), ep.raw, items, ep.handoff, ep.library,
+                                          ep.library.usable_statuses(), capacity, geometries)
+        data = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if opt.build_manifest:
+            if manifest_path.exists() and manifest_path.read_bytes() != data:
+                # F-19: an existing (possibly approved) manifest is kept as a timestamped copy before it is replaced.
+                old = manifest_path.read_bytes()
+                keep = manifest_path.with_name(f"{manifest_path.name}.{time.strftime('%Y%m%d-%H%M%S')}."
+                                               f"{hashlib.sha256(old).hexdigest()[:8]}.bak")
+                atomic(keep, old)
+                print(f"KEPT the previous manifest as {keep.name}")
+            atomic(manifest_path, data)
+            print(f"WROTE {manifest_path} sha256 {hashlib.sha256(data).hexdigest()}" +
+                  (f"; BLOCK_FOR_REVIEW images: {', '.join(f'IMG-{n:02d}' for n in sorted(blocks))}" if blocks else ""))
+            return
+        current = manifest_path.read_bytes()
+        if canonical_json(strict_json_loads(current, manifest_path.name)) != canonical_json(manifest):
+            raise ManifestError(f"{manifest_path.name} differs from Agent 2's own derivation; rebuild it with "
+                                "--build-manifest and review the dry run before approving")
+        if blocks:
+            raise ManifestError("the manifest still blocks " + ", ".join(f"IMG-{n:02d}" for n in sorted(blocks)) +
+                                "; it cannot be approved")
+        db.approve_manifest(ep.identity.story_uid, ep.identity.revision, hashlib.sha256(current).hexdigest(),
+                            manifest["md_sha256"], manifest["metadata_sha256"])
+        print(f"APPROVED MANIFEST {manifest_path.name} sha256 {hashlib.sha256(current).hexdigest()} for "
+              f"{ep.identity.story_uid} revision {ep.identity.revision}")
+    finally:
+        db.close()
 
 
 def main():
     setup_console()
     parser = argparse.ArgumentParser(description="WO GALI Agent 2 " + VERSION, allow_abbrev=False)
-    parser.add_argument("selector", help="43 | 41-45 | 41,43,45")
+    parser.add_argument("selector", nargs="?", help="43 | 41-45 | 41,43,45")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--routing-json", action="store_true",
                         help="with --dry-run: also print one routing JSON record per image")
@@ -8915,15 +12566,42 @@ def main():
                         help="approve an existing image as it is, e.g. 40:1 (repeatable): a kept image that differs "
                              "from the current requirement (such as its geometry) then counts as owner-approved and "
                              "may guide later images. The image itself is never changed; only its record is.")
+    group = parser.add_argument_group("V11.23 selection, reservation and registry")
+    group.add_argument("--reserve", action="store_true",
+                       help="reserve the ghost phase and thumbnail design (before the prompts are written) and print "
+                            "the writer handoff JSON; with a selector for existing stories, else with --story-uid")
+    group.add_argument("--phase", metavar="PNN", help="OWNER ghost phase for --reserve, e.g. P03")
+    group.add_argument("--design", metavar="ID", help="OWNER thumbnail design for --reserve, e.g. H")
+    group.add_argument("--exclude-design", metavar="ID", action="append", default=[],
+                       help="a design the story prohibits (repeatable)")
+    group.add_argument("--no-ghost-phase", action="store_true", help="--reserve: the story has no canonical ghost")
+    group.add_argument("--revise", action="store_true",
+                       help="--reserve: explicitly supersede the story's existing reservation")
+    group.add_argument("--story-uid", metavar="UID")
+    group.add_argument("--artwork-uid", metavar="UID", help="shared by the Hindi and English versions of one story")
+    group.add_argument("--episode", metavar="N")
+    group.add_argument("--language", metavar="CODE")
+    group.add_argument("--revision", metavar="N", type=int, default=1)
+    group.add_argument("--approve-asset", metavar="ASSET_ID",
+                       help="approve the exact content of one local Folder 1 file for a registry asset (P01.G01, "
+                            "DESIGN.A, ...)")
+    group.add_argument("--asset-file", metavar="NAME", help="with --approve-asset: the exact file to approve")
+    group.add_argument("--inventory", action="store_true", help="print the registry inventory and stop")
+    group.add_argument("--probe-capacity", metavar="N", type=int,
+                       help="live: verify that one ChatGPT composer accepts N ordered attachments (byte-verified "
+                            "previews) on this profile and account, record the evidence, send nothing")
+    group.add_argument("--intent-template", metavar="EP", help="print the writer intent skeleton of one story")
+    group.add_argument("--build-manifest", metavar="EP", help="derive STORY_..routing.json from its intent file")
+    group.add_argument("--approve-manifest", metavar="EP", help="approve the derived routing manifest of one story")
     opt = parser.parse_args()
     resubmit: Dict[int, set] = {}
     approve: Dict[int, set] = {}
     for flag, items_, target in (("--resubmit", opt.resubmit, resubmit), ("--approve", opt.approve, approve)):
         for item in items_:
-            m = re.fullmatch(r"\s*0*(\d{1,3})\s*:\s*(?:IMG[-_]?)?0*(\d{1,3})\s*", item, re.I)
-            if not m:
-                parser.error(f"{flag} {item!r}: use EPISODE:IMAGE, for example 40:19")
-            target.setdefault(int(m[1]), set()).add(int(m[2]))
+            pair = parse_ep_img(item)
+            if pair is None:
+                parser.error(f"{flag} {item!r}: use EPISODE:IMAGE, for example 40:19 or 1000:19")
+            target.setdefault(pair[0], set()).add(pair[1])
     both = sorted(f"{e}:{n}" for e in resubmit for n in resubmit[e] & approve.get(e, set()))
     if both:
         parser.error(f"--resubmit and --approve name the same image ({', '.join(both)}); choose one")
@@ -8932,15 +12610,37 @@ def main():
     if opt.routing_json and not opt.dry_run:
         parser.error("--routing-json is a dry-run report; the live run stores the same records in "
                      + ROUTING_STATE_FILE)
+    commands = [opt.reserve, bool(opt.approve_asset), opt.inventory, bool(opt.intent_template),
+                bool(opt.build_manifest), bool(opt.approve_manifest), opt.probe_capacity is not None]
+    if sum(commands) > 1 or (any(commands) and opt.dry_run):
+        parser.error("--reserve, --approve-asset, --inventory, --intent-template, --build-manifest, "
+                     "--approve-manifest and --probe-capacity are separate commands (and never part of --dry-run)")
+    if opt.probe_capacity is not None and not 1 <= opt.probe_capacity <= 8:
+        parser.error("--probe-capacity N: N from 1 to 8")
+    if opt.revision < 1:
+        parser.error("--revision N: a positive story revision")
+    if not any(commands) and not opt.selector:
+        parser.error("a story selector is required (43 | 41-45 | 41,43,45)")
     base = Path(__file__).resolve().parent
     cfg = load_config(base / "config.json")
+    install_registry(load_registry(base))
     validate_reference_config(cfg)
     library = ReferenceLibrary(base)
-    statuses = None
-    if opt.dry_run:
-        print(f"{VERSION} AUTOMATION ROOT: {base}" +
-              ("" if base.name == "WO_GALI_AUTOMATION" else "  (note: folder is not named WO_GALI_AUTOMATION)"))
-        statuses = report_library(library)
+    if opt.inventory:
+        report_inventory(library)
+        return
+    if opt.probe_capacity is not None:
+        asyncio.run(run_probe(base, opt.probe_capacity, opt.profile))
+        return
+    if opt.approve_asset:
+        cmd_approve_asset(base, opt, library)
+        return
+    if opt.reserve:
+        cmd_reserve(base, cfg, opt, library)
+        return
+    if opt.intent_template or opt.build_manifest or opt.approve_manifest:
+        cmd_manifest(base, cfg, opt, library)
+        return
     plans, problems = [], []
     found = discover(base, opt.selector)
     selected = {extract_episode_number(path.stem) for path in found}
@@ -8948,24 +12648,32 @@ def main():
         for ep_no in sorted(set(target) - selected):
             log(f"{flag} " + ", ".join(f"{ep_no}:{n}" for n in sorted(target[ep_no])) +
                 f" ignored: EP {ep_no} is not in the selection {opt.selector}")
-    for path in found:
-        if opt.dry_run:
-            print(f"\n{VERSION} {path}")
-            parse(path, dry_run=True)
-        items, refplans, ep = plan_story(path, cfg)
-        plans.append((path, items, refplans, ep))
-        if opt.dry_run:
-            for n in (1, 2):
-                if n not in items:
-                    print(f"  FINAL IMG-{n:02d} skipped or absent")
-                    continue
-                composed = message(n, items[n], refplans[n])
-                print(f"  FINAL IMG-{n:02d} chars={len(composed)} "
-                      f"first160={composed[:160]!r} last140={composed[-140:]!r}")
-            problems += report_plans(base, path, items, refplans, ep, statuses, opt.routing_json,
-                                     resubmit.get(extract_episode_number(path.stem), ()),
-                                     approve.get(extract_episode_number(path.stem), ()))
     if opt.dry_run:
+        print(f"{VERSION} AUTOMATION ROOT: {base}" +
+              ("" if base.name == "WO_GALI_AUTOMATION" else "  (note: folder is not named WO_GALI_AUTOMATION)"))
+        report_library(library)
+        db = StateDB(base, readonly=True)          # never created or written by the dry run
+        history = db.history()
+        capacity, why = attachment_capacity(cfg, db, capability_context(resolve_profile_cfg(base, cfg, opt.profile)[0]))
+        print(f"  Attachment capacity: {why}")
+        try:
+            for path in found:
+                print(f"\n{VERSION} {path}")
+                parse(path, dry_run=True)
+                items, refplans, ep = route_story(base, path, cfg, library, db, history=history, capacity=capacity)
+                plans.append((path, items, refplans, ep))
+                for n in (1, 2):
+                    if n not in items:
+                        print(f"  FINAL IMG-{n:02d} skipped or absent")
+                        continue
+                    composed = message(n, items[n], refplans[n])
+                    print(f"  FINAL IMG-{n:02d} chars={len(composed)} "
+                          f"first160={composed[:160]!r} last140={composed[-140:]!r}")
+                problems += report_plans(base, path, items, refplans, ep, ep.library.statuses(), opt.routing_json,
+                                         resubmit.get(extract_episode_number(path.stem), ()),
+                                         approve.get(extract_episode_number(path.stem), ()))
+        finally:
+            db.close()
         total = sum(len(p) for _, p, _, _ in plans)
         refs = sum(len(rp[n].refs) for _, _, rp, _ in plans for n in rp)
         if problems:
@@ -8976,12 +12684,22 @@ def main():
         print(f"DRY RUN OK: {len(plans)} stories, {total} prompts, {refs} planned reference attachments, "
               "strict sequential order")
         return
-    preflight(base, plans, library, resubmit, approve)
-    prevent_windows_sleep(True)
+    db = StateDB(base)
     try:
-        asyncio.run(live(base, plans, opt.profile, library, resubmit, approve))
+        capacity, why = attachment_capacity(cfg, db, capability_context(resolve_profile_cfg(base, cfg, opt.profile)[0]))
+        log(f"Attachment capacity: {why}")
+        for path in found:
+            # The ghost phase and thumbnail design are reserved atomically before the first image of the story.
+            items, refplans, ep = route_story(base, path, cfg, library, db, reserve_now=True, capacity=capacity)
+            plans.append((path, items, refplans, ep))
+        preflight(base, plans, library, resubmit, approve)
+        prevent_windows_sleep(True)
+        try:
+            asyncio.run(live(base, plans, opt.profile, library, resubmit, approve, db=db, capacity=capacity))
+        finally:
+            prevent_windows_sleep(False)
     finally:
-        prevent_windows_sleep(False)
+        db.close()
 
 
 if __name__ == "__main__":
