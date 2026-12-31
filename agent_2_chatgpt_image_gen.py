@@ -1,4 +1,4 @@
-"""WO GALI Agent 2 V11.21 | Python 3.13 | Brave CDP.
+"""WO GALI Agent 2 V11.22 | Python 3.13 | Brave CDP.
 Run in the automation directory. Dry run uses the standard library only.
 Live dependencies: Pillow and playwright. Existing Brave windows stay open.
 V11.19: permanent dual-folder reference routing. Folder 1 is the read-only library in
@@ -25,6 +25,17 @@ thumbnail; output sizes are read in context (mandatory, approved, prohibited, or
 are checked exactly; a kept image that misses the current requirement without the owner's approval is never used as a
 reference (another validated anchor is used where one serves every role, else the dependent image blocks; --approve
 EP:IMG approves a kept image as it is).
+V11.22: a ghost named only as obstructed, gone from the place, a sound, a dialogue mention or not yet on screen is
+no sighting unless the sentence goes on to show her, and a clause whose subject "she" can only mean her (nobody else
+in the frame may be "she") counts like a mention ("No part of her is visible"); a negation scoped to a photo, a
+hidden face of a placed ghost or an off-screen body with a supernatural hand keeps the visible part; a face or a
+body the prompt says is not shown is no face or costume anchor; a frame that says both that she is absent and
+visible, or whose deciding words may be about somebody else, is blocked with a diagnostic (a REF line decides
+instead; such a frame is no anchor); a numbered "Final Thumbnail" heading counts with an explicit poster-composition
+instruction; input, source and ignored sizes never approve an output, a mandatory prompt size is not widened by
+heading sizes, and "Generate/Make/Output ... at WxH" demands that size unless hedged or a size in the scene; a
+replaced file is no approval of its geometry (approvals hold for the exact approved content), and a reference that
+changes on disk during the run gets the next run's audit verdict before it is uploaded.
 """
 from __future__ import annotations
 
@@ -52,7 +63,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 
-VERSION = "V11.21"
+VERSION = "V11.22"
 STATE_FILE = "_active_story_state.json"
 MIN_IMAGE_SIDE = 512
 COOLDOWN_MIN_SEC = 90
@@ -803,6 +814,37 @@ THUMB_IN_SCENE_TEXT_RE = re.compile(
 THUMB_SELF_RE = re.compile(
     r"\b(?:youtube\s+(?:shorts\s+)?thumbnail|thumbnail\s+(?:illustration|composition|image|art|artwork|design|poster)|"
     r"poster\s+(?:composition|illustration|design|artwork)|cover\s+(?:art|artwork|illustration))\b", re.I)
+# V11.22: an instruction to take the composition from the attached poster: one sentence names the attached, uploaded
+# or reference poster (cover, thumbnail) and its composition or layout, in either order ("Use the attached poster only
+# for composition", "Composition from the attached poster only.", "Use the poster I attached as a composition guide").
+# A layout or design of something else ("Use the reference layout of IMG-01") is continuity, not a poster.
+COMPOSITION_POSTER_RE = re.compile(
+    r"\b(?:attached|uploaded|provided|given|reference|supplied|enclosed|sample|example)\s+(?:[\w'’-]+\s+){0,2}?"
+    r"(?:poster|cover|thumbnail)s?\b|"
+    r"\b(?:poster|cover|thumbnail)s?\s+(?:(?:that|which)\s+(?:is|was)\s+|(?:i|we|you)\s+(?:have\s+)?)?(?:attached|"
+    r"uploaded|provided|supplied|sent|gave|shared)\b", re.I)
+COMPOSITION_WORD_RE = re.compile(r"\b(?:compos(?:e|es|ed|ing|ition|itions)|layouts?|framing|arrangement|structure)\b",
+                                 re.I)
+# ... or the composition of a poster named in the instruction itself ("Use the poster only for composition", "Take the
+# composition from the poster", "the movie poster's layout"); not "The cover layout of the old diary is torn".
+_COMPOSITION_WORD = r"(?:composition|layout|framing|structure|arrangement)"
+# A poster, a thumbnail, or a cover in its poster sense ("the movie cover"; not "the cover shot", "the drain cover").
+_POSTER_NOUN = (r"(?:posters?|thumbnails?|(?:attached|uploaded|reference|movie|film|book|album|magazine|episode|"
+                r"final|poster)\s+covers?|covers?(?=\s+(?:art|artwork|design|image|poster)\b))")
+POSTER_COMPOSITION_RE = re.compile(
+    rf"\b{_COMPOSITION_WORD}\s+(?:of|from|like|as|in)\s+(?:the|this|that|its|a)\s+(?:[\w'’-]+\s+){{0,2}}?"
+    rf"{_POSTER_NOUN}\b|"
+    rf"\b{_POSTER_NOUN}\b(?:\s+[\w'’-]+){{0,3}}?,?\s+(?:but\s+)?(?:only\s+)?(?:for|as)\s+(?:the\s+|a\s+|its\s+)?"
+    rf"(?:[\w-]+\s+)?{_COMPOSITION_WORD}\b|"
+    rf"\b(?:posters?|thumbnails?)['’]s\s+{_COMPOSITION_WORD}\b", re.I)
+# ... "Base the composition on the poster.", "Let the poster guide the composition.", "Compose the image like the
+# poster." (not "Keep the same composition as IMG-01, with the torn poster still on the door").
+POSTER_GUIDES_RE = re.compile(
+    rf"\b(?:base|model|pattern)\s+(?:the|its|your)\s+(?:[\w-]+\s+)?{_COMPOSITION_WORD}\s+(?:on|after|upon)\s+"
+    rf"(?:the|this|that|a)\s+(?:[\w'’-]+\s+){{0,2}}?{_POSTER_NOUN}\b|"
+    rf"\b{_POSTER_NOUN}\s+(?:to\s+)?guides?\s+(?:the|its|your)\s+(?:[\w-]+\s+)?{_COMPOSITION_WORD}\b|"
+    rf"\bcompose\s+(?:the\s+(?:image|frame|thumbnail|shot)\s+|it\s+)?like\s+(?:the|this|that)\s+(?:[\w'’-]+\s+){{0,2}}?"
+    rf"{_POSTER_NOUN}\b", re.I)
 THUMB_PROMPT_CUE_RE = re.compile(
     r"\b(?:(?:top|bottom|title|headline)\s+banner|banner\s+(?:text|reading|reads|says)|title\s+text|headline\s+text|"
     r"reading\s+exactly|text\s+reads?|typography|lettering|design\s+[abc]\b)|\btitle\b[^.]{0,60}\bacross\s+the\s+"
@@ -811,7 +853,8 @@ THUMB_PROMPT_CUE_RE = re.compile(
 
 def _thumbnail_cue(header, prompt):
     """The item has a thumbnail's own features: a design letter in its heading, a first prompt sentence that calls the
-    image a thumbnail or poster composition, or overlay text or typography in a sentence of the prompt that is not about
+    image a thumbnail or poster composition, an instruction to take the composition from the attached poster (V11.22),
+    or overlay text or typography in a sentence of the prompt that is not about
     text on something inside the scene ("the notification text reads ...", "faded lettering peels off the old
     sign")."""
     if re.search(r"\bdesign\s+[abc]\b", header, re.I):
@@ -819,6 +862,16 @@ def _thumbnail_cue(header, prompt):
     sentences = [sentence for _, _, sentence in _sentences(prompt)]
     if sentences and THUMB_SELF_RE.search(sentences[0]) and not THUMB_IN_SCENE_TEXT_RE.search(sentences[0]):
         return True
+    for i, sentence in enumerate(sentences):         # "Use the attached poster only for composition." (V11.22)
+        if THUMB_IN_SCENE_TEXT_RE.search(sentence):
+            continue
+        if ((COMPOSITION_POSTER_RE.search(sentence) and COMPOSITION_WORD_RE.search(sentence)) or
+                POSTER_COMPOSITION_RE.search(sentence) or POSTER_GUIDES_RE.search(sentence)):
+            return True
+        nxt = sentences[i + 1] if i + 1 < len(sentences) else ""
+        if COMPOSITION_POSTER_RE.search(sentence) and re.match(rf"\W*(?:only\s+)?its\s+{_COMPOSITION_WORD}\b", nxt,
+                                                               re.I):
+            return True                    # "Use the attached poster. Only its composition matters."
     return any(THUMB_PROMPT_CUE_RE.search(sentence) and not THUMB_IN_SCENE_TEXT_RE.search(sentence)
                for sentence in sentences)
 
@@ -1122,6 +1175,7 @@ class RefPlan:
         self.has_visible_ghost = self.furious = self.is_first_ghost = False
         self.sighting = None
         self.geometry = None                  # approved output geometry (set by plan_episode)
+        self.peer_geometry = {}               # {image: geometry} of every image of the episode (V11.22)
 
     @property
     def deps(self):
@@ -1906,6 +1960,7 @@ class Route:
         self.items: List[Tuple[str, PlanRef]] = []
         self.rule, self.category, self.notes = "RULE 2", "NORMAL", []
         self.first_ghost = self.furious = self.conflict = False
+        self.vis_conflict = ""                # contradictory ghost visibility (V11.22)
 
     def add(self, group, image=None, asset="", *, role, use, evidence=""):
         for g, ref in self.items:
@@ -1950,6 +2005,7 @@ def _ghost_route(ep, n, reg, r, thumb):
     """Rules 3 and 4 for the approved WO GALI ghost, and 3-E/4-E for an episode-specific ghost."""
     approved = ep.approved_ghost
     row = reg.sightings[n]
+    r.vis_conflict = "; ".join(x.diagnostic for x in row.values() if x.diagnostic)
     s = row.get(approved.key) if approved else None
     if s is not None and s.visible:
         st = reg.ghost[approved.key]
@@ -2468,6 +2524,33 @@ def plan_item(ep, n, reg, episode=None):
         if plan.category.startswith("GHOST"):
             plan.category = "ATTACK" + plan.category[len("GHOST"):]
         plan.notes.append("the owner's GHOST_FURIOUS reference sets the attack expression")
+    if route.vis_conflict:
+        # V11.22: the prompt states that the ghost is not in the image and that it is visible, or a 'she'/'her'
+        # statement that decides it may be about another woman; nothing is guessed.
+        if plan.origin == "AUTO":
+            advice = ("" if "unclear ghost visibility" not in route.vis_conflict else
+                      " (say whose part it is)" if "a part of it" in route.vis_conflict else
+                      " (name the ghost instead of 'she' or 'her')")
+            plan.blocked.append(f"{route.vis_conflict}. Rewrite the prompt so that it states clearly whether the ghost "
+                                f"is in this image{advice}, or add a REF line that lists the references of this image")
+        else:
+            plan.notes.append(f"{route.vis_conflict}: the owner's REF line decides the references; no ghost visibility "
+                              "was assumed for the anchors")
+            st = reg.ghost.get(ep.approved_ghost.key) if ep.approved_ghost else None
+            anchor = st.identity if st is not None and st.first_done else None
+            if plan.rule == "RULE 2" and not plan.thumbnail:
+                # The owner lists the episode ghost anchor (Rule 4) or the permanent ghost files (Rule 3): they go out
+                # with the instructions of that rule.
+                if anchor is not None and any(r.image == anchor for r in plan.refs):
+                    plan.rule, plan.category = "RULE 4", "GHOST"
+                    label = ep.approved_ghost.label
+                    for ref in plan.refs:
+                        if ref.image == anchor and not ref.labelled and not ref.roles:
+                            ref.add(f"EPISODE GHOST ({label})", f"the episode ghost's canonical identity and regional "
+                                    f"attire ({label}): face, hair, garment, garment color and body",
+                                    "owner-assigned in the blueprint; EPISODE_GHOST_ANCHOR")
+                elif any(r.asset in GHOST_ASSETS for r in plan.refs):
+                    plan.rule, plan.category = "RULE 3", "GHOST"
     if route.conflict:
         # The prompt describes the WO GALI ghost's face as furious and as calm; the owner's face file decides.
         if owner_faces == {"ghost_furious"}:
@@ -2602,6 +2685,11 @@ def plan_episode(items, details, cfg, episode=None, slug=None, unavailable=froze
         plan.geometry = output_geometry(items[n], ep.header(n))
         plans[n] = plan
         reg.record(n, plan)
+    # V11.22: every plan knows the required geometry of the episode's images, so a reference that changes on disk
+    # during the run is checked against the geometry of its own image before it is uploaded.
+    geometries = {m: p.geometry for m, p in plans.items()}
+    for plan in plans.values():
+        plan.peer_geometry = geometries
     return plans, ep
 
 
@@ -2791,6 +2879,8 @@ class Sighting:
         # Visibility of the descriptive mentions only ("the stranger, a frail man ..."); a passing reference
         # such as "where the stranger stands" can show a ghost but never makes an image its anchor.
         self.anchor = anchor
+        # V11.22: the prompt states both that the ghost is not in the image and that it is visible.
+        self.diagnostic = ""
 
     @property
     def visible(self):
@@ -2970,7 +3060,17 @@ _FRAME_MOD = (r"(?:(?:same|final|opening|closing|wide|close|close-up|medium|curr
               r"establishing)\s+)?")
 _ABSENT_COPULA = (r"(?:is|are|was|were|stays|stay|remains|remain|keeps|keep|will\s+be|must\s+be|should\s+be|"
                   r"has\s+to\s+be|needs\s+to\s+be|is\s+kept)")
-_ABSENT_ADVERB = r"(?:(?:still|completely|entirely|fully|just|always|also|itself|herself|himself|again|safely)\s+)"
+_ABSENT_ADVERB = r"(?:(?:still|completely|entirely|fully|just|always|also|itself|herself|himself|again|safely|yet)\s+)"
+# V11.22: places a ghost can leave ("has left the room") and channels that only tell of her ("mentioned only in
+# dialogue").
+_ABSENT_PLACE = (r"(?:room|rooms|house|home|corridor|hall|hallway|ward|flat|apartment|building|platform|station|train|"
+                 r"coach|compartment|carriage|car|bus|frame|scene|shot|image|place|area|kitchen|bedroom|bathroom|attic|"
+                 r"cellar|basement|stairwell|staircase|street|lane|road|village|temple|church|courtyard|garden|office|"
+                 r"classroom|hostel|dormitory|shop|store|doorway|balcony|terrace|roof|well|forest|field|tunnel|bridge)")
+_NARRATION = (r"(?:dialogue|dialog|dialogues|conversation|conversations|narration|narrative|voice-?over|voiceover|"
+              r"caption|captions|subtitles?|story|stories|tale|tales|text|letter|letters|note|notes|diary|call|"
+              r"phone\s+call|message|messages|whispers?|rumou?rs?|gossip|legend|legends|news|radio|song|songs|words|"
+              r"line|lines|thoughts?|memory|memories|flashback|description|script|lyrics)")
 _ABSENT_NOT = (rf"(?:(?:{_ABSENT_COPULA}\s+{_ABSENT_ADVERB}{{0,2}})?(?:not|never|nowhere|no\s+longer)|"
                r"(?:isn['’]t|aren['’]t|wasn['’]t|weren['’]t))\s+")
 # "by Riya", "to her": somebody in the story does not see it; "to the camera" or "from view" is the viewer.
@@ -2998,6 +3098,12 @@ _OFFSCREEN_VERB = (r"(?:(?:whisper|laugh|call|hum|sing|scream|speak|talk|wait|lu
                    r"stay)(?:s|es|e|ed|d|ing|ming|ting)?|cr(?:y|ies|ied|ying)|hid(?:es?|ing|den)?|sang|spoke|wept)\s+"
                    r"(?:(?:his|her|their|my|your|its|the|a|an)\s+(?:[\w'’-]+\s+){1,2}?)?"
                    r"(?:(?:softly|quietly|faintly|loudly|again|still|somewhere|out|just|right|silently|nearby)\s+)?")
+# V11.22: where she is while only heard: not in the frame ("walks across the floor above", "from the other side of the
+# door"); not "floats above the bed".
+_OFFSTAGE = (r"(?:(?:floor|room|ceiling|attic|flat|apartment|storey|story)\s+(?:above|below)|from\s+(?:above|below|"
+             r"upstairs|downstairs|outside|next\s+door)|upstairs|downstairs|next\s+door|(?:from|on)\s+the\s+other\s+"
+             r"side|behind\s+the\s+(?:locked\s+|closed\s+)?(?:wall|walls|door|curtain|partition)|in\s+the\s+(?:next|"
+             r"other|adjoining)\s+room|beyond\s+the\s+(?:door|wall)|through\s+the\s+(?:wall|walls|ceiling|floor))")
 GHOST_ABSENT_AFTER_RE = re.compile(
     r"^\W{0,3}(?:(?:who|which|that)\s+(?=(?:is|are|remains|remain|stays|stay|keeps|must|should|does|will|never|"
     r"isn['’]t|aren['’]t|doesn['’]t|won['’]t|cannot|can['’]t)\b))?"
@@ -3020,8 +3126,220 @@ GHOST_ABSENT_AFTER_RE = re.compile(
     rf"{_ABSENT_COPULA}\s+{_ABSENT_ADVERB}{{0,2}}(?:absent\b(?!-)|(?:invisible|unseen)\b{_FOR_VIEWER})|"
     r"(?:(?:is|are)\s+)?(?:only\s+)?(?:mentioned|heard|felt|sensed|implied|talked\s+about|referred\s+to)\b,?\s*"
     r"(?:(?:but|and|yet)\s+)?(?:(?:is|it|she|he|they|remains|stays)\s+){0,2}(?:(?:never|not)\s+(?:seen|shown|visible|"
-    r"depicted|on[\s-]?screen)|invisible|unseen|off[\s-]?screen|out\s+of\s+(?:frame|sight|view))\b"
+    r"depicted|on[\s-]?screen)|invisible|unseen|off[\s-]?screen|out\s+of\s+(?:frame|sight|view))\b|"
+    # V11.22: not yet in the image ("has not appeared yet", "is yet to appear", "will appear only later")
+    r"(?:has|have|had)\s+(?:not|n['’]t)\s+(?:yet\s+)?(?:appeared|arrived|entered|come\s+in|shown\s+up|"
+    r"materiali[sz]ed)\b"
+    r"(?!\s+(?:in|on|at)\s+(?:the\s+|a\s+)?(?:mirror|photo|photograph|picture|window|glass|painting)s?\b)|"
+    r"(?:is|are|has|have)\s+yet\s+to\s+(?:appear|arrive|enter|show\s+up|be\s+(?:seen|shown|visible)|materiali[sz]e)\b|"
+    r"(?:will|is\s+going\s+to)\s+(?:only\s+)?(?:appear|arrive|enter|show\s+up)\s+(?:only\s+)?(?:later|"
+    r"in\s+(?:a\s+)?later\s+"
+    r"(?:shot|frame|scene|image)|in\s+the\s+next\s+(?:shot|frame|scene|image))\b|"
+    r"(?:is|are)\s+about\s+to\s+(?:appear|enter|arrive|show\s+up)\b|"
+    # V11.22: completely hidden by something ("is completely obscured by the wall")
+    rf"{_ABSENT_COPULA}\s+(?:(?:still|now|again|always)\s+)?(?:completely|fully|entirely|totally|"
+    rf"wholly)\s+(?:(?:obscured|"
+    r"hidden|concealed|blocked|masked)(?=\s*(?:$|[.;:,!?)])|\s+(?:by|behind|beneath|under|inside|from\s+(?:view|"
+    r"sight))\b)|"
+    r"swallowed\s+by\s+(?:the\s+)?(?:darkness|dark|shadows?|fog|mist|smoke|night|blackness)\b|out\s+of\s+(?:sight|"
+    r"view)\b)|"
+    # V11.22: gone from the place shown ("has left the room", "has gone.")
+    r"(?:has|have|had)\s+(?:already\s+|just\s+|long\s+|now\s+)?(?:(?:left|exited|fled|departed\s+from)\s+(?:the|this|"
+    r"her|"
+    rf"his|its|(?-i:[A-Z][a-z]+)['’]s)\s+(?:[\w'’-]+\s+){{0,2}}?{_ABSENT_PLACE}\b|(?:left|gone|departed|fled|"
+    rf"withdrawn|retreated)"
+    r"(?=\s*(?:$|[.;:,!?)])|\s+(?:now|already|again|for\s+good|and|but)\b))|"
+    # V11.22: only told of ("is mentioned only in dialogue", "is described in the letter")
+    r"(?:is|are|was|were)\s+(?:(?:only|just|merely|solely)\s+(?:mentioned|referenced|referred\s+to|talked\s+about|"
+    r"spoken\s+"
+    r"(?:of|about)|discussed|named|described)|(?:mentioned|referenced|referred\s+to|talked\s+about|spoken\s+(?:of|"
+    r"about)|"
+    r"discussed|named|described)\s+(?:only|just|merely|solely))\s+(?:in|through|by|via|during|within)\s+(?:the\s+|a\s+|"
+    r"an\s+|"
+    rf"his\s+|her\s+|their\s+|its\s+)?(?:[\w-]+\s+){{0,2}}?{_NARRATION}\b|"
+    # V11.22: somewhere else ("waits elsewhere in the hostel", "is in another room")
+    r"(?:(?:is|are|stays?|remains?|waits?|lurks?|hides?|lingers?)\s+)?(?:still\s+|"
+    r"now\s+)?(?:elsewhere|somewhere\s+else|"
+    r"in\s+(?:another|a\s+different|the\s+next)\s+(?:room|part\s+of\s+the\s+(?:house|hostel|building)|building|house|"
+    r"carriage|coach|compartment|ward))\b|"
+    # V11.22: only heard ("is only heard", "can only be heard", "is heard moaning in the next room")
+    r"(?:is|are)\s+(?:only\s+|just\s+|merely\s+)?heard\b"
+    r"(?![^.]{0,160}?(?:\b(?:then|suddenly|before|until|and)|;)\s*,?\s*(?:(?:then|soon|now|finally|suddenly|at\s+once|"
+    r"a\s+moment\s+later|moments?\s+later|seconds?\s+later|minutes?\s+later)\s*,?\s+)*she\s+(?:steps?|appears?|"
+    r"emerges?|bursts?|lunges?|comes?|enters?|rushes?|leaps?|jumps?|crawls?|stands?)\b)"
+    rf"(?:(?=[^.;,]{{0,80}}\b{_OFFSTAGE}\b)|"
+    r"(?![^.;]{0,90}\b(?:she\s+(?:\w+\s+)?(?:stands?|steps?|appears?|"
+    r"emerges?|lunges?|floats?|drifts?|glides?|crawls?|looms?|leans?|walks?)|her\s+(?:[\w'’-]+\s+){0,2}?(?:face|hands?|"
+    r"fingers?|eyes?|body|figure|shadow|reflection|silhouette)\s+(?:\w+\s+)?(?:is\s+|are\s+)?(?:visible|appears?|"
+    r"emerges?|looms?|shows?)|seen|visible|shown|appears?|"
+    r"appearing|steps?|stands?|standing|emerges?|enters?|lunges?|drifts?|floats?|glides?|walks?|crawls?|moves?|"
+    r"approaches?|rushes?|leans?|reaches?|looms?|hovers?)\b))|"
+    r"(?:can|could)\s+only\s+be\s+(?:heard|felt|sensed|smelled|smelt)\b|"
+    r"(?:is|are)\s+(?:only|just|merely|nothing\s+but)\s+(?:a|an)\s+(?:voice|sound|whisper|presence|feeling|rumou?r|"
+    r"story|"
+    r"legend|memory|thought|name)\b"
     r")", re.I)
+# V11.22: told of in a dialogue or a story without "only" ("is mentioned in the dialogue"): this mention shows nothing.
+TOLD_OF_RE = re.compile(
+    r"^\W{0,3}(?:is|are|was|were)\s+(?:mentioned|referenced|referred\s+to|talked\s+about|"
+    r"spoken\s+(?:of|about)|discussed|"
+    r"described|recalled|remembered|written\s+about|pictured)\s+(?:in|through|by|via|during|"
+    r"within)\s+(?:the\s+|a\s+|an\s+|"
+    rf"his\s+|her\s+|their\s+|its\s+)?(?:[\w-]+\s+){{0,2}}?{_NARRATION}\b", re.I)
+# V11.22: the ghost named only as the source of a sound, a story or a memory ("Only the sound of the ghost is
+# heard", "the protagonist talks about the ghost"): no sighting of its own.
+NONVISUAL_LEAD_RE = re.compile(
+    r"\b(?:sound|sounds|noise|noises|voice|voices|whisper|whispers|whispering|laughter|laugh|laughing|giggle|giggling|"
+    r"cackle|cackling|scream|screams|screaming|shriek|shrieks|cry|cries|crying|wail|wails|wailing|moan|moans|moaning|"
+    r"groan|groans|song|songs|singing|humming|hum|lullaby|footsteps?|footfalls?|breath|breathing|scent|smell|stench|"
+    r"perfume|presence|echo|echoes|call|calls|knock|knocks|knocking|name|story|stories|legend|legends|tale|tales|"
+    r"sob|sobs|sobbing|weeping|howl|howls|howling|sigh|sighs|sighing|murmur|murmurs|murmuring|hiss|hissing|chant|"
+    r"chants|chanting|melody|tune|music|whimper|whimpers|whimpering|shrieking|groaning|gasp|gasps|gasping|"
+    r"warnings|articles?|reports?|books?|poems?|accounts?|descriptions?|gossip|"
+    r"rumou?rs?|memory|memories|thought|thoughts|warning|curse|mention)\s+(?:of|about|regarding|concerning)\s+"
+    r"(?:the\s+|a\s+|an\s+|that\s+|this\s+)?$|"
+    r"\b(?:mentions?|mentioned|mentioning|talks?\s+about|talked\s+about|talking\s+about|speaks?\s+(?:of|about)|"
+    r"spoke\s+(?:of|about)|speaking\s+(?:of|about)|asks?\s+about|asked\s+about|hears?\s+(?:about|of|stories\s+about)|"
+    r"heard\s+(?:about|of)|reads?\s+about|tells?\s+(?:\w+\s+){0,2}?(?:about|of)|told\s+(?:\w+\s+){0,2}?(?:about|of)|"
+    r"warns?\s+(?:\w+\s+){0,2}?(?:about|of)|warned\s+(?:\w+\s+){0,2}?(?:about|of)|stories\s+(?:about|of)|"
+    r"rumou?rs?\s+(?:about|of)|news\s+(?:about|of)|jokes?\s+about|thinks?\s+about|wonders?\s+about|"
+    r"dreams?\s+(?:about|of))\s+(?:the\s+|a\s+|an\s+|that\s+|this\s+)?$", re.I)
+# V11.22: "waits by the window", "waits for him in the doorway"; not "waits outside" or "waits in the next room".
+_WAITS_HERE = (r"wait(?:s|ing)?\s+(?:for\s+(?:him|her|them|us|me|(?:the|his|her)\s+[\w-]+|[A-Z][a-z]+)\s+)?"
+               r"(?!outside\b|elsewhere\b|(?:in|inside)\s+(?:the\s+|an?\s+)?(?:next|another|other|"
+               r"adjoining)\b)(?:right\s+|silently\s+|quietly\s+|motionless\s+)?(?:behind|beside|"
+               r"next\s+to|by|near|at|in|"
+               r"on|under|beneath|inside|against|among|across)\b")
+# V11.22: "she is in the room", "she is right here": placed in the frame.
+_IN_THE_ROOM = (r"(?:is\s+)?(?:right\s+|still\s+|now\s+)?(?:here\b|in\s+(?:the|this)\s+(?:same\s+)?(?:room|frame|shot|"
+                r"scene)\b|in\s+the\s+doorway\b)(?=\s*(?:[,;.:!?]|$)|\s+with\s+(?:him|her|them|the\s+protagonist)\b|"
+                r"\s+(?:right\s+)?(?:behind|beside|next\s+to|close\s+to)\s+(?:him|her|them|the\s+protagonist|"
+                r"(?-i:[A-Z][a-z]+)(?!['’]s))\b)")
+# V11.22: she (or a part of her) does something that shows her in a later clause of the same sentence: "... as she
+# lunges at him", "; her furious face looms inches from his", "where her pale figure stands", "; her bare grey feet
+# appear under the door". Only these verbs: a sound ("as she wails", "she whispers") or a knock shows nothing.
+_SHOWN_ACTION = (r"(?:stand|sit|float|hover|lunge|crawl|loom|lean|crouch|step|glide|drift|rise|peer|stare|kneel|attack|"
+                 r"clutch|reach|grab|grip|rest|touch|press|appear|emerge|glow|hang|dangle|curl|wrap|claw|seize|drag|"
+                 r"pull|push|strangle|choke|bite|scratch|slide|creep|watch|lurk|tower|stretch|walk|run|rush|charge|"
+                 r"approach|enter|climb|jump|leap|turn|twist|block|hold|lift|raise|stroke|brush|look|gaze|glare|"
+                 r"smile|grin|bend|sway|swing|fall|spread|move|flicker|slip|pass|cross|shift)")
+_SHOWN_ACTION_ING = (r"(?:standing|sitting|floating|hovering|lunging|crawling|looming|leaning|crouching|kneeling|"
+                     r"lurking|watching|reaching|creeping|gliding|drifting|walking|running|rushing|staring|peering|"
+                     r"towering|climbing|approaching|grabbing|clutching|pressing|stepping|emerging|appearing)")
+# V11.22: "she is right behind him", "she is in the doorway": placed in the frame.
+_IS_PLACED = (r"is\s+(?:right\s+|still\s+|now\s+|already\s+|standing\s+)?(?:behind|beside|next\s+to|in\s+front\s+of|"
+              r"at\s+the\s+(?:door|window|foot)|in\s+the\s+(?:doorway|corner))\b")
+SHE_ACTS_RE = re.compile(
+    r"(?:[;,:]|\b(?:as|while|when|and|then|before|after|until|but|yet|where|that))\s+(?:(?:at\s+once|suddenly|now|then|"
+    r"instantly|immediately|already|still|slowly|silently)\s*,?\s+)?(?:she\s+(?:now\s+|still\s+|"
+    rf"suddenly\s+|slowly\s+|silently\s+)?(?:{_WAITS_HERE}|{_SHOWN_ACTION}(?:s|es)|{_IS_PLACED}|"
+    rf"is\s+(?:now\s+|still\s+)?{_SHOWN_ACTION_ING})|"
+    r"her\s+(?:[\w'’-]+\s+){0,2}?(?:face|hands?|"
+    r"fingers?|eyes?|body|figure|arms?|feet|hair|shadow|reflection|silhouette)\s+(?:now\s+|still\s+|suddenly\s+|"
+    rf"slowly\s+|silently\s+)?(?:{_SHOWN_ACTION}(?:s|es)?|(?:is|are)\s+(?:clearly\s+)?visible))\b", re.I)
+# V11.22: where she moves while only heard: not in the frame ("walks across the floor above", "from the other side").
+OFFSTAGE_RE = re.compile(rf"\b{_OFFSTAGE}\b", re.I)
+# An entrance from an offstage place shows her ("emerges through the wall", "lunges at him from behind the door",
+# "walks in from the other side", "creeps out from behind the curtain", "her pale hand pushes through the wall");
+# anything else there does not ("walks across the floor above", "she is behind the locked door", "she sits in the room
+# next door").
+_ENTRANCE_RE = re.compile(
+    r"\b(?:appears?|emerges?|enters?|lunges?|materiali[sz]es?|bursts?|(?:steps?|walks?|comes?|creeps?|crawls?|runs?|"
+    r"rushes?|leaps?|jumps?|glides?|floats?|drifts?|reaches?|slides?|bursts?|push(?:es)?|pokes?|breaks?|seeps?|"
+    r"slips?|claws?)\s+(?:in|out|into|through|inside|toward|towards|at|forward)|crosses\s+the\s+threshold)\b", re.I)
+# Movement that keeps her where she is ("walks across the floor above", "approaches the door from the other side"); an
+# entrance ("emerges through the wall", "lunges at him from behind the door") shows her.
+_STAYING_MOVE_RE = re.compile(r"\b(?:walk|walks|walking|move|moves|moving|approach|approaches|approaching|pace|paces|"
+                              r"pacing|wander|wanders|wandering|roam|roams|roaming|pass|passes|passing|cross|crosses|"
+                              r"crossing|climb|climbs|climbing|run|runs|running|creep|creeps|creeping)\b", re.I)
+# Actions only the ghost does in these stories ("rises from the well", "her bare grey feet appear under the door").
+_GHOSTLY_ACTION_RE = re.compile(r"\b(?:float|hover|glide|drift|loom|emerge|appear|crawl|lunge|rise|materiali[sz]e)",
+                                re.I)
+# V11.22: a ghost that is in the frame by her own action or position (an empty room does not hide her then).
+PRESENCE_RE = re.compile(
+    r"\b(?:stands?|standing|sits?|sitting|floats?|floating|hovers?|hovering|lunges?|lunging|crawls?|crawling|"
+    r"watch(?:es|ing)|leans?|leaning|appears?|appearing|emerges?|emerging|reach(?:es|ing)|grabs?|grabbing|looms?|"
+    r"looming|crouch(?:es|ing)|steps?|stepping|glides?|gliding|drifts?|drifting|rises?|rising|peers?|peering|"
+    rf"stares?|staring|kneels?|kneeling|attacks?|attacking|clutch(?:es|ing)|lurks?|lurking|{_WAITS_HERE}|"
+    rf"{_IS_PLACED})\b",
+    re.I)
+# "at midnight", "every night", "every full moon", "last night", "used to", "the villagers say": a habit, the past or
+# a story, not this image ("once again" and "as though she would strike" are this image).
+NOT_NOW_RE = re.compile(
+    r"\b(?:every|each)\s+(?:(?:full|new|other|single)\s+)?(?:night|evening|morning|day|week|month|year|moon|"
+    r"winter|summer|monsoon|time|amavasya)\b|\b(?:at\s+midnight|at\s+night|nightly|always|usually|often|sometimes|"
+    r"used\s+to|last\s+(?:night|week|month|year)|yesterday|years?\s+ago|long\s+ago|back\s+then|in\s+those\s+days|"
+    r"when\s+(?:he|she|they|i|we)\s+first|before\s+(?:she|he)\s+died|(?<!\bat\s)once(?!\s+(?:again|more)))\b|"
+    r"^\s*would\b", re.I)
+# V11.22: what people tell about her, anywhere in the rest of the sentence ("..., the villagers say").
+REPORTED_SPEECH_RE = re.compile(
+    r"\b(?:(?:the\s+)?(?:villagers|locals|people|neighbou?rs|elders|old\s+(?:women|men)|they|everyone|others)\s+"
+    r"(?:say|said|claim|claimed|believe|believed|whisper)|it\s+is\s+said|legend\s+(?:says|has\s+it)|according\s+to|"
+    r"(?:the\s+)?(?:story|legend|tale|rumou?r)\s+goes)\b|"
+    # "..., his grandfather says.", "..., the old book says." (a speaker, never "..., and she whispers.")
+    r",\s*(?:(?:the|his|her|their|an?|my|our)\s+(?:[\w'’-]+\s+){0,2}?|(?-i:[A-Z][a-z]+)\s+)(?:says?|said|"
+    r"claims?|claimed|insists?|"
+    r"insisted|swears?|swore|believes?|believed|whispers?|whispered|writes?|wrote|recalls?|recalled|remembers?|"
+    r"remembered|warns?|warned|explains?|explained)\s*[.!?]?\s*$", re.I)
+# V11.22: a story frame before 'she' ("In the village legend, she waits by the old well").
+STORY_FRAME_BEFORE_RE = re.compile(
+    r"\b(?<!\bas\s)(?<!\blike\s)(?:in|according\s+to|from)\s+(?:the\s+|his\s+|her\s+|their\s+|an?\s+)?"
+    r"(?:[\w'’-]+\s+){0,2}?"
+    r"(?:legends?|story|stories|tales?|myths?|folklore|rumou?rs?|diary|letters?|books?|articles?|newspapers?|reports?|"
+    r"dreams?|nightmares?|memory|memories|flashbacks?|imagination|accounts?|songs?|poems?|films?|movies?)\b", re.I)
+# V11.22: the words before a colon report what somebody says, believes or writes ("warns him about the ghost: she
+# walks the corridors"); "The presence of the ghost is unmistakable: she floats above the bed" shows her.
+SPEECH_BEFORE_COLON_RE = re.compile(
+    r"\b(?:says?|said|tells?|told|warns?|warned|whispers?|whispered|explains?|explained|writes?|wrote|reads?|"
+    r"insists?|insisted|claims?|claimed|believes?|believed|thinks?|thought|remembers?|remembered|recalls?|recalled|"
+    r"swears?|swore|mutters?|muttered|murmurs?|murmured|asks?|asked|shouts?|shouted|screams?|screamed|cries|cried|"
+    r"warning|rumou?rs?|legend|story|stories|diary|letter|note|message)\b[^:]*:\s*$", re.I)
+# V11.22: a negation scoped to a picture inside the scene ("is not visible in the photo"): it says nothing about the
+# room itself.
+SCOPED_NEGATION_RE = re.compile(
+    r"^\W{0,3}(?:[\w'’-]+\s+){0,2}?(?:is|are|remains|stays|does\s+not\s+appear|doesn['’]t\s+appear|never\s+appears)?\s*"
+    r"(?:not\s+(?:visible|shown|seen|there)|invisible|absent|missing|nowhere)?\s*(?:in|on|from|inside|"
+    r"within)\s+(?:the\s+|a\s+|"
+    r"an\s+|this\s+|that\s+|her\s+|his\s+|its\s+|their\s+)?(?:[\w'’-]+\s+){0,2}?(?:photo|photograph|picture|portrait|"
+    r"painting|mirror|reflection|glass|window|screen|video|footage|feed|monitor|phone|tv|drawing|sketch|poster)s?\b",
+    re.I)
+# V11.22: the next sentence places her in the room: "... not visible in the photo. She stands behind the protagonist."
+SHE_PRESENT_RE = re.compile(
+    r"^\W*(?:(?:but|yet|instead|still|however|and),?\s+)?she\s+(?:is\s+|still\s+)?(?:stands?|standing|sits?|sitting|"
+    rf"{_WAITS_HERE}|{_IN_THE_ROOM}|lurks?|looms?|hovers?|"
+    r"crouch(?:es)?|leans?\s+(?:over|in|toward|towards)|right\s+behind|behind|watch(?:es)?|watching|reach(?:es)?|"
+    r"grabs?|lunges?|floats?|floating|glides?|appears?\s+(?:behind|beside|in\s+the\s+(?:room|doorway|corner))|"
+    r"steps?\s+(?:out|in|into|forward|closer))\b", re.I)
+# V11.22: a possessive part that is not shown ("the ghost's face is not shown"): only that part is hidden.
+PART_SUBJECT_NEGATED_RE = re.compile(
+    r"^(?:['’]s)?\s+(?:[\w-]+\s+){0,2}?(?P<part>face|faces|features|eyes?|head|mouth|expression|hands?|fingers?|feet|"
+    r"foot|legs?|arms?|hair|teeth)\s+(?:is\s+|are\s+|stays?\s+|remains?\s+|keeps?\s+)?(?:still\s+|completely\s+|"
+    r"fully\s+|"
+    r"entirely\s+)?(?:not\s+(?:shown|visible|seen|depicted|drawn|revealed|in\s+(?:the\s+|this\s+)?(?:frame|shot|view))|"
+    r"never\s+(?:shown|seen|visible|revealed)|hidden|covered|veiled|obscured|concealed|out\s+of\s+(?:frame|view|"
+    r"shot))\b",
+    re.I)
+_FACE_PARTS = ("face", "faces", "features", "eye", "eyes", "head", "mouth", "expression", "teeth")
+# V11.22: an explicit visibility statement about the ghost itself ("full body visible", "is clearly visible").
+EXPLICIT_VISIBLE_RE = re.compile(
+    r"\b(?:(?:full[- ]body|full[- ]length|whole\s+body|entire\s+body|full\s+figure|her\s+face|its\s+face|face|figure|"
+    r"body)\s+(?:is\s+)?(?:clearly\s+|fully\s+|plainly\s+)?visible|(?:is|are|stands?|appears?)\s+(?:clearly\s+|"
+    r"fully\s+|"
+    r"plainly\s+)?(?:visible|on[\s-]?screen|in\s+(?:full\s+)?view|in\s+(?:the|this)\s+(?:frame|shot))|(?:clearly|"
+    r"fully)\s+"
+    r"visible|in\s+full\s+view)\b", re.I)
+# V11.22: "No part of her is visible", "Nothing of the ghost can be seen".
+NO_PART_RE = re.compile(
+    r"\b(?:no|not\s+(?:a|one|any))\s+(?:part|trace|sign|bit|glimpse|inch|hint|portion)\s+of\s+(?P<who>her|him|it|the\s+"
+    r"(?:[\w'’-]+\s+){0,3}?[\w'’-]+)\s+(?:is|are|can\s+be|could\s+be|was|will\s+be|should\s+be|must\s+be|may\s+be)\s+"
+    r"(?:visible|seen|shown|on[\s-]?screen|in\s+(?:the\s+|this\s+)?(?:frame|shot|view))\b|"
+    r"\bnothing\s+of\s+(?P<who2>her|him|it|the\s+(?:[\w'’-]+\s+){0,3}?[\w'’-]+)\s+(?:is|can\s+be)\s+(?:visible|seen|"
+    r"shown)\b",
+    re.I)
+# V11.22: "she" as the subject of a clause: sentence start or after ; , : or a conjunction.
+SHE_SUBJECT_RE = re.compile(r"(?:(?<=^)|(?<=[.;:!?,])\s*|\b(?:yet|but|and|while|as|when|then|so|though|although|"
+                            r"until|that)\s+)"
+                            r"(?P<she>she)\b", re.I)
 # "Off-screen, the ghost whispers his name."
 GHOST_ABSENT_BEFORE_RE = re.compile(
     r"(?:^|[,;:]\s*|\b(?:while|as|but|and)\s+)(?:still\s+|completely\s+)?(?:off[\s-]?(?:screen|camera|frame)|"
@@ -3044,10 +3362,79 @@ _GHOST_PARTS = (r"reflections?|shadows?|silhouettes?|outline|shape|hands?|finger
 PRONOUN_PART_RE = re.compile(
     rf"\s*(?:(?:(?:and\s+)?(?:but|yet)|however|still|though|even\s+so|nevertheless|instead),?\s+)?(?:only\s+)?"
     rf"(?P<owner>its|her|his)\s+(?:[\w'’-]+\s+){{0,2}}?(?P<part>{_GHOST_PARTS})\b(?P<rest>[^.;]*)", re.I)
+# V11.22: an absolute phrase right after the absence clause describes its subject, the ghost: "stands a step off-screen,
+# one pale hand gripping the door frame", "is out of frame, a long shadow falling across the floor".
+OWNERLESS_PART_RE = re.compile(
+    r"\s*(?:and\s+|with\s+)?(?:only\s+)?(?:one|a|an|the|two|both)\s+(?P<adj>(?:(?![\w-]+['’]s\b)(?!(?:protagonist|man|"
+    r"woman|boy|girl|child|"
+    r"person)\b)[\w'’-]+\s+){0,3}?)(?P<part>hands?|fingers?|fingertips?|arms?|feet|foot|nails?|claws?|hair|hem|eyes?|"
+    r"shadow|reflection|silhouette)\b(?P<rest>[^.;]*)", re.I)
+# What makes such a part the ghost's: a look no living person has ("pale", "bony", "clawed", "rotting") or a claw.
+GHOSTLY_PART_RE = re.compile(
+    r"\b(?:pale|deathly|death-pale|ashen|ash-grey|ash-gray|grey-skinned|gray-skinned|bloodless|bony|skeletal|clawed|"
+    r"taloned|long-nailed|withered|rotting|rotten|decayed|decaying|blackened|charred|translucent|ghostly|ghastly|"
+    r"spectral|corpse-like|corpse-white|cadaverous|unnaturally|impossibly)\b", re.I)
+# ... unless it is described as a living person's ("a trembling hand"), or another owner is named ("the hand of the
+# old man", "belongs to Riya", "is Riya's").
+HUMAN_PART_RE = re.compile(r"\b(?:trembling|shaking|quivering|sweaty|sweating|nervous|frightened|terrified)\b", re.I)
+PART_OWNER_RE = re.compile(r"^\s+of\s+(?!(?:her|its)\b)|\b(?:belongs?\s+to|(?:is|are)\s+(?:the\s+)?(?:[\w-]+['’]s|his|"
+                           r"theirs|mine|yours|ours)\b)", re.I)
+# Parts that are hers without a ghostly look when nobody else owns them: her shadow, silhouette or reflection.
+_SHAPE_PARTS = ("shadow", "reflection", "silhouette")
+# The clause after the absence statement: ", one pale hand ...", "; one pale hand ...", " with one pale hand ...".
+_PART_CLAUSE_RE = re.compile(r"[;,:]\s*|\s+(?=(?:and|with)\s+(?:only\s+)?(?:one|a|an|the|two|both)\s)", re.I)
+# ... also after a phrase between them ("in the dark hallway", "the corridor silent", "watching him"); after a phrase
+# whose subject is a person who may own that part ("Riya stands at the door", "the protagonist at the door", "he steps
+# back") the part is unclear.
+_PART_OTHER_OWNER_RE = re.compile(
+    r"\s*(?:(?:and|while|as|but|yet|then|where)\s+)?(?:(?:he|they|someone|somebody|everyone)\b|"
+    r"(?:(?:the|a|an|his|her|their|our|my|this|that)\s+(?:[\w'’-]+\s+){0,2}?)?(?:protagonist|hero|heroine|man|men|"
+    r"woman|women|boy|girl|child|children|kid|people|person|family|couple|friend|roommate|student|guard|warden|"
+    r"driver|caretaker|watchman|doctor|nurse|mother|father|brother|sister|son|daughter|husband|wife|grandfather|"
+    r"grandmother|uncle|aunt|neighbou?r|stranger|villager|priest|monk|officer|servant|maid|teacher|passenger)s?\b"
+    r"(?!['’]s)|(?-i:(?!(?:The|A|An|Then|Now|Only|Outside|Inside|Here|There|Just|Still|Behind|Beside|In|On|At)\b)"
+    r"[A-Z][a-z]+)\b(?!['’]s))", re.I)
+
+
+def _ownerless_part(tail, following):
+    """V11.22: a part without an owner right after the absence clause or opening the next sentence ("stands a step
+    off-screen, one pale hand gripping the door frame", ". One pale hand grips the door frame."). -> (match, 'hers')
+    for a supernatural part (GHOSTLY_PART_RE, a claw, or her shadow / silhouette / reflection), (match, 'unclear')
+    for a part that may be anybody's ("one long grey hand reaching out from under the bed", or any part after another
+    person: "is off-screen, Riya stands at the door, one pale hand gripping the door frame"), or None (none, or
+    somebody else's: "a trembling hand", "the hand gripping the handle is Riya's")."""
+    texts = [tail[sep.end():] for sep in list(_PART_CLAUSE_RE.finditer(tail))[:4]]
+    # "off-screen, Riya stands at the door, one pale hand ...": after another person the part may be hers or Riya's
+    other_at = next((i for i, text in enumerate(texts)
+                     if not OWNERLESS_PART_RE.match(text) and _PART_OTHER_OWNER_RE.match(text)), len(texts))
+    texts += [following] if following else []
+    for i, text in enumerate(texts):
+        loose = OWNERLESS_PART_RE.match(text)
+        owner = PART_OWNER_RE.search(loose["rest"]) if loose else None
+        if owner and GENERIC_GHOST_RE.search(loose["rest"][owner.start():owner.end() + 20]):
+            owner = None                                   # "one pale hand, which is the ghost's own, gripping ..."
+        if (not loose or not PART_ACTION_RE.match(re.sub(r"^\s*,\s*(?:which|that)\s+[^,]*,", "", loose["rest"])) or
+                PART_NEGATED_RE.match(loose["rest"]) or HUMAN_PART_RE.search(loose["adj"]) or owner):
+            continue
+        part = loose["part"].lower()
+        hers = GHOSTLY_PART_RE.search(loose["adj"]) or part.startswith("claw") or part in _SHAPE_PARTS
+        return loose, ("hers" if hers and i <= other_at else "unclear")
+    return None
+PART_ACTION_RE = re.compile(
+    r"^\s*,?\s*(?:[\w-]+\s+){0,1}?(?:gripping|clutching|curling|curled|reaching|pressing|pressed|resting|hanging|"
+    r"emerging|"
+    r"protruding|poking|stretching|stretched|clawing|wrapped|wrapping|touching|holding|visible|"
+    r"showing|sliding|creeping|"
+    r"tapping|scratching|knocking|pushing|pulling|grabbing|extending|extended|falling|spreading|glowing|peering|"
+    r"staring|"
+    # V11.22: or a finite verb ("; one pale hand grips the door frame")
+    r"grips?|clutch(?:es)?|curls?|reach(?:es)?|press(?:es)?|rests?|hangs?|emerges?|protrudes?|pokes?|"
+    r"stretch(?:es)?|claws?|wraps?|touch(?:es)?|slides?|creeps?|taps?|scratch(?:es)?|grabs?|extends?|glows?|"
+    r"peers?|stares?|(?:is|are)\s+visible)\b", re.I)
 CONTRAST_PART_RE = re.compile(
     r"\b(?:but|yet|though|although|however|except|save|while|whereas|only)\b,?\s+(?P<lead>(?:(?:visible|seen|shown)\s+)?"
-    r"(?:only\s+)?(?:(?:as|through|in|via|by)\s+)?(?:(?:a|an|the|its|her|his|their)\s+|the\s+[\w'’-]+['’]s\s+)?"
-    rf"(?:[\w'’-]+\s+){{0,2}}?)(?P<part>{_GHOST_PARTS})\b(?P<rest>[^.;]*)", re.I)
+    r"(?:only\s+)?(?:(?:as|through|in|via|by|for)\s+)?(?:(?:a|an|the|its|her|his|their)\s+|the\s+[\w'’-]+['’]s\s+)?"
+    rf"(?:[\w'’-]+\s+){{0,3}}?)(?P<part>{_GHOST_PARTS})\b(?P<rest>[^.;]*)", re.I)
 # "the mirror shows her reflection", "In the mirror, (however,) her reflection stares back".
 MIRROR_SHOWS_REFLECTION_RE = re.compile(
     r"\b(?:mirror|window|glass|pane|water|puddle|screen)s?\b[^.;]{0,30}?\b(?:shows?|showing|reflects?|reflecting|holds?|"
@@ -3063,7 +3450,9 @@ REFLECTING_SURFACE_RE = re.compile(r"(?:mirror|window|glass|pane|water|puddle|sc
 # frame is not in it, unless a part of it is explicitly shown.
 _FRAME_ONLY_WHO = r"(?:the\s+)?(?:[\w'’-]+\s+){0,6}?[\w'’-]+"
 # "visible in the mirror", "on the phone screen": what a reflection or a screen shows, not the frame.
-_NOT_IN_A_SURFACE = (r"(?!\s+(?:in|on|through)\s+(?:the\s+|a\s+|his\s+|her\s+|its\s+|their\s+)?(?:[\w'’-]+\s+)?"
+_NOT_IN_A_SURFACE = (r"(?!\s+(?:in|at)\s+(?:the\s+)?(?:foreground|front|centre|center|focus|light|"
+                     r"first\s+glance|first)\b)"
+                     r"(?!\s+(?:in|on|through)\s+(?:the\s+|a\s+|his\s+|her\s+|its\s+|their\s+)?(?:[\w'’-]+\s+)?"
                      r"(?:mirror|reflection|glass|window|screen|photo|photograph|picture|painting|video|monitor|phone|"
                      r"tv|water|puddle)s?\b(?!-))")
 FRAME_ONLY_RE = re.compile(
@@ -3157,6 +3546,135 @@ def _her_is_ghost(ep, n, entity):
     return _only_woman(ep, n, entity, [m for rx in entity.res for m in rx.finditer(prompt)])
 
 
+# V11.22: a person word used for a place or a thing ("girls' hostel", "guard room", "the nurse's station") is nobody.
+_PLACE_AFTER = (r"(?!(?:['’](?!s))?\s+(?:hostels?|rooms?|corridors?|wards?|booths?|houses?|quarters|blocks?|wings?|"
+                r"dorms?|dormitor(?:y|ies)|bathrooms?|toilets?|washrooms?|schools?|colleges?|offices?|buildings?|"
+                r"areas?|"
+                r"camps?|posts?|cabins?|stations?|desks?|lounges?|canteens?|mess|kitchens?|beds?|sections?|floors?|"
+                r"halls?|lobb(?:y|ies)|gates?|counters?|cells?|towers?|lodges?|barracks|uniforms?|caps?|badges?|"
+                r"cards?|huts?|sheds?|bus|buses|cars?|vans?|seats?|lockers?|bunks?)\b(?!\s+(?:herself|himself|"
+                r"themselves|down)\b))")
+# V11.22: people of unknown gender, who may be the 'she' of a sentence ("the nurse", "his roommate", "a stranger").
+NEUTRAL_PERSON_RE = re.compile(
+    r"\b(?:friend|roommate|room-mate|flatmate|housemate|bunkmate|student|classmate|teacher|schoolteacher|tutor|"
+    r"professor|lecturer|librarian|neighbou?r|guard|warden|driver|caretaker|housekeeper|babysitter|doctor|stranger|"
+    r"child|kid|person|someone|somebody|colleague|coworker|co-worker|boss|manager|cousin|passenger|patient|visitor|"
+    r"guest|owner|tenant|lodger|villager|teenager|servant|cook|cleaner|receptionist|clerk|officer|inspector|"
+    r"journalist|reporter|shopkeeper|vendor|customer|client|tourist|traveller|traveler|worker|parent|spouse|"
+    rf"partner|sibling|teen|youngster|survivor|victim|figure\s+in\s+the\s+crowd)s?\b{_PLACE_AFTER}", re.I)
+# V11.22: words for a woman that FEMALE_PERSON_RE (V11.21) does not list, for the V11.22 pronoun rules only.
+OTHER_FEMALE_RE = re.compile(
+    r"\b(?:girlfriends?|step-?mothers?|step-?sisters?|step-?daughters?|granddaughters?|nieces?|fianc[eé]es?|"
+    r"matrons?|midwi(?:fe|ves)|housewi(?:fe|ves)|housemaids?|maidservants?|bridesmaids?|nann(?:y|ies)|ayahs?|"
+    r"governess(?:es)?|waitress(?:es)?|hostess(?:es)?|stewardess(?:es)?|priestess(?:es)?|heroines?|mistress(?:es)?|"
+    r"duchess(?:es)?|empress(?:es)?|countess(?:es)?|spinsters?|(?:mother|sister|daughter)s?-in-law|grannies|mum|mom|"
+    r"mummy|mommy|mama|bahu|beti|mami)\b", re.I)
+_FEMALE_IN_FRAME_RE = re.compile(rf"(?:{FEMALE_PERSON_RE.pattern}|{OTHER_FEMALE_RE.pattern}){_PLACE_AFTER}", re.I)
+# ... described as a man ("the old watchman, a bearded man"): not a 'she'.
+_MALE_APPOSITIVE_RE = re.compile(rf"\s*,\s+(?:an?|the)\s+(?:[\w'’-]+\s+){{0,3}}?(?:{GHOST_MALE_RE.pattern})", re.I)
+# V11.22: an unlearned name as the object of an action on a person, or right behind/beside it ("watches Riya",
+# "behind Meera's bed"): a person who may be 'she'; not a place ("near Kisaragi station", "over Ranipokhari").
+UNLEARNED_OBJECT_NAME_RE = re.compile(
+    r"\b(?i:watch(?:es|ing)?|grabs?|grabbing|attacks?|follows?|stalks?|chases?|hugs?|holds?|seizes?|strangles?|"
+    r"chokes?|touches?|(?:stares?|looks?|glares?|smiles?|lunges?|whispers?|calls?\s+out)\s+(?:at|to)|behind|beside|"
+    r"next\s+to|in\s+front\s+of|over|toward|towards|near|with|and)\s+([A-Z][a-z]{2,})(?:['’]s)?\b"
+    r"(?!\s+(?i:station|lake|temple|road|street|lane|village|town|city|fort|palace|haveli|market|bazaar|hills?|river|"
+    r"bridge|park|garden|forest|mountain|beach|well|tower|mahal|ghat|junction|nagar|colony|hospital|school|college|"
+    r"hostel|house|bhawan|bhavan|mandir|masjid|church)\b)")
+# A name in a possessive ("Riya's room", "Meera's bed").
+_POSSESSIVE_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})['’]s\b")
+# Capitalised words that UNLEARNED_NAME_RE takes for a name in production prompts.
+_NOT_A_PERSON = {"Nothing", "Number", "Dry", "Devanagari", "Everything", "Everyone", "Nobody", "None", "Nowhere",
+                 "Lightning", "Thunder", "Rain", "Wind", "Fog", "Mist", "Smoke", "Darkness", "Silence", "Moonlight",
+                 "Light", "Blood", "Water", "Fire", "Dust", "Snow", "Shadows", "Night", "Dawn", "Dusk", "Time",
+                 "Midnight", "Footsteps", "Storm", "Hail", "Sunlight", "Candlelight", "Torchlight", "Lamplight",
+                 "Diwali", "Holi", "Navratri", "Dussehra", "Eid", "Christmas", "Halloween", "Onam", "Pongal", "Lohri"}
+# V11.22: "is described in the old letter as a pale bride", "appears as a young widow": her own description; not a time
+# clause ("appears in the doorway as a little girl screams").
+GHOST_AS_RE = re.compile(r"\b(?:described|depicted|shown|portrayed|remembered|known|pictured|imagined|drawn|painted|"
+                         r"appears?|dressed|disguised)\b[^,;.]{0,40}?\bas\s+(?:an?|the)\s+[^,;.]*", re.I)
+_TIME_AS_RE = re.compile(
+    rf"\bas\s+(?:an?|the)\s+(?:[\w'’-]+\s+){{0,2}}?(?:{FEMALE_PERSON_RE.pattern}|{OTHER_FEMALE_RE.pattern}|"
+    rf"{NEUTRAL_PERSON_RE.pattern}|\b(?:man|men|boy|boys|husband|father|son|brother|uncle)\b)\s+"
+    r"(?:screams|cries|watches|enters|opens|walks|runs|looks|turns|stares|sleeps|sits|stands|waits|prays|sings|weeps|"
+    r"wails|shouts|calls|knocks|leaves|arrives|passes|reads|writes|faints|falls|gasps|shrieks|steps|comes|goes|"
+    r"smiles|laughs|whispers|sobs|freezes|flees|hides|peeks|points|climbs|kneels|plays|dances|drops|grabs|pulls|"
+    r"pushes|reaches|rushes|wakes|jumps|trembles|shivers|sleepwalks|pauses|listens|backs|retreats)\b",
+    re.I)
+# The ghost's own appositive: its head up to the first preposition or relative word ("the WO GALI ghost, a pale bride
+# in red"); "the ... " appositives only with a ghostly or female head ("the dead bride of the haveli"), never a list
+# ("the WO GALI ghost, the protagonist and Riya").
+_APPOSITIVE_END_RE = re.compile(r"\s+(?:in|of|with|from|who|whose|that|which|wearing|dressed|clad|holding|at|on|under|"
+                                r"near|by|for|to|into|inside|beside|behind|and|while|as)\b|[,;.:]")
+_GHOST_HEAD_RE = re.compile(r"\b(?:bride|widow|woman|lady|girl|spirit|ghost|nun|mother|wife|queen|princess|witch|"
+                            r"demon|churel|chudail|daayan|dayan|bhootni|apparition|phantom|wraith|figure|entity|soul|"
+                            r"banshee|maiden|daughter)s?\b", re.I)
+
+
+def _without_ghost(ep, n, entity):
+    """V11.22: the masked prompt of frame n with this ghost's mentions, the head of their appositive and an 'as a ...'
+    description of her (GHOST_AS_RE, in her own clause, not a time clause) blanked, same length."""
+    text = _masked(ep.items[n])
+    spans = []
+    for m in (m for rx in entity.res for m in rx.finditer(text)):
+        # "the ghost woman", "the WO GALI ghost, a pale bride in red": her own words; not "the ghost watches Riya"
+        own = re.match(rf"(?:['’]s)?(?:\s+(?={FEMALE_PERSON_RE.pattern})[\w'’-]+)?", text[m.end():], re.I)
+        end = m.end() + own.end()
+        of = re.match(rf"\s+of\s+(?:an?|the)\s+(?:[\w'’-]+\s+){{0,2}}?{_GHOST_HEAD_RE.pattern}", text[end:], re.I)
+        if of:
+            end += of.end()          # "the WO GALI ghost of a murdered bride"
+        app = re.match(r"\s*,\s+(?:once\s+|formerly\s+|now\s+|still\s+)?(an?|the(?:\s+same)?)\s+", text[end:], re.I)
+        if app:
+            body = end + app.end()
+            stop = _APPOSITIVE_END_RE.search(text, body)
+            head_end = stop.start() if stop else len(text)
+            if app[1].lower() != "the" or _GHOST_HEAD_RE.search(text[body:head_end]):
+                end = head_end
+        spans.append((m.start(), end))
+        clause_end = m.end() + re.search(r"[;.]|$", text[m.end():]).start()
+        spans += [(m.end() + d.start(), m.end() + d.end()) for d in GHOST_AS_RE.finditer(text[m.end():clause_end])
+                  if not _TIME_AS_RE.search(d[0])]
+    for a, b in spans:
+        text = text[:a] + " " * (b - a) + text[b:]
+    return text
+
+
+def _others_in(ep, n, text):
+    """V11.22: who else may be 'she' in text (a prompt or part of it without the ghost, _without_ghost).
+    -> (women, names, anonymous): the story's women and characters of unknown gender named in it (also in a possessive:
+    "calls Riya's name") or, with frame n, in that frame; unlearned names in it ("Meera enters", "watches Meera"); and
+    whether a female word or a person of unknown gender without a name is left beside them ("the nurse")."""
+    women = [c for c in ep.characters.values() if _maybe_woman(c) and
+             ((n is not None and ep.mentions(n, c)) or c.pattern.search(text))]
+    rest = text
+    for c in women:
+        for m in c.pattern.finditer(text):
+            own = re.match(r"(?:['’]s)?(?:\s*,\s+(?:an?|the same)\s+[^,;.:]*)?", text[m.end():])
+            rest = rest[:m.start()] + " " * (m.end() - m.start() + own.end()) + rest[m.end() + own.end():]
+    known = {w for c in ep.characters.values() for w in c.key.split()}
+    def male(x):                     # "the old watchman, a bearded man" (not "Meera hides under his bed")
+        return bool(_MALE_APPOSITIVE_RE.match(rest, x.end()))
+
+    names = list(dict.fromkeys(x[1] for rx in (UNLEARNED_NAME_RE, UNLEARNED_OBJECT_NAME_RE, _POSSESSIVE_NAME_RE)
+                               for x in rx.finditer(rest)
+                               if x[1] not in NAME_STOP and x[1] not in NOT_A_NAME and x[1] not in known and
+                               x[1] not in _NOT_A_PERSON and not male(x)))
+    anonymous = _FEMALE_IN_FRAME_RE.search(rest) or any(not male(x) for x in NEUTRAL_PERSON_RE.finditer(rest))
+    return women, names, bool(anonymous)
+
+
+def _pronoun_is_ghost(ep, n, entity):
+    """V11.22: 'she'/'her' in frame n means this ghost for the V11.22 pronoun rules: she is a woman and nobody else in
+    the frame may be 'she' (no woman or character of unknown gender of the story, also in a possessive, no female
+    word outside her own description, no person of unknown gender such as "the nurse", no unlearned name, and no
+    female protagonist whom the frame does not name: _lead_woman_unnamed)."""
+    if ep is None or n is None or entity is None:
+        return True
+    if not (entity.approved or entity.kind == "FEMALE"):
+        return False
+    return not any(_others_in(ep, n, _without_ghost(ep, n, entity))) and not _lead_woman_unnamed(ep, n)
+
+
 def _contrast_part(tail, following="", entity=None, ep=None, n=None):
     """The level of a ghost part that is still shown although the mention itself is not ('but its reflection is
     visible in the mirror'), or ''. tail: the rest of the mention's sentence; following: the next sentence.
@@ -3203,6 +3721,13 @@ def _contrast_part(tail, following="", entity=None, ep=None, n=None):
                 _her_is_ghost(ep, n, entity) or _other_woman_after(text[mirror.end():], ep, n)):
             return "REFLECTION"
     first = re.search(r"[;,:]", tail)
+    # V11.22: a supernatural part without an owner right after the absence clause (", one pale hand gripping the door
+    # frame", "; one pale hand grips ...", ", with one pale hand ...") or opening the next sentence ("One pale hand
+    # grips the door frame.") is hers; "a wet hand clutching the umbrella handle" or "a trembling hand" is somebody
+    # else's.
+    loose = _ownerless_part(tail, following)
+    if loose is not None and loose[1] == "hers":
+        return _part_level(loose[0])
     for text in ((tail[first.end():],) if first else ()) + ((following,) if following else ()):
         m = PRONOUN_PART_RE.match(text)
         if not m or PART_NEGATED_RE.match(m["rest"]):
@@ -3235,6 +3760,18 @@ QUALIFIED_ABSENCE_THEN_PRESENT_RE = re.compile(
     r"(?:but\s+|yet\s+)?(?:she|it|he)\s+(?:is\s+|still\s+)?(?:stands?|standing|sits?|sitting|waits?|waiting|lurks?|"
     r"looms?|hovers?|crouch(?:es)?|leans?|right\s+behind|behind|watch(?:es)?|watching|reach(?:es)?|grabs?|lunges?)\b",
     re.I)
+# V11.22: left one place and now present in the frame, with herself as the subject of the next verb: "has left the
+# bathroom and stands right behind him in the hall", "has left the room and is now standing behind him"; not "has left
+# the room, and the protagonist, still shaking, stands alone".
+DEPARTED_THEN_PRESENT_RE = re.compile(
+    r"^\W{0,3}(?:has|have|had)\s+(?:already\s+|just\s+|now\s+)?(?:left|exited|fled|departed\s+from)\b"
+    r"(?:\s+[\w'’-]+){0,5}?\s*,?\s*(?:\band\b|\bthen\b|,)\s*(?:,\s*(?:[\w'’-]+\s+){0,3}?[\w'’-]+\s*,\s*)?"
+    r"(?:(?:now|then|suddenly|already|silently|slowly)\s+)?(?:she\s+)?(?:(?:is|was)\s+)?(?:now\s+|then\s+|"
+    r"suddenly\s+|already\s+|silently\s+|slowly\s+|right\s+)?(?:stands?|standing|crawls?|crawling|floats?|floating|"
+    r"hovers?|hovering|lunges?|lunging|looms?|looming|leans?|leaning|crouch(?:es|ing)?|sits?|sitting|"
+    r"waits?\s+(?:right\s+)?(?:behind|beside|in\s+front)|waiting\s+(?:right\s+)?(?:behind|beside|in\s+front)|"
+    r"appears?|appearing|emerges?|emerging|reach(?:es|ing)?|grabs?|grabbing|watch(?:es|ing)?|glides?|gliding|"
+    r"drifts?|drifting|steps?|stepping|walks?|walking|rises?|rising|peers?|peering|stares?|staring)\b", re.I)
 # A relative clause about a habit, not this frame: "who never appears in daylight / in mirrors / to anyone but him".
 HABIT_CLAUSE_RE = re.compile(
     r"^\W{0,3}(?:who|which|that)\s+(?:never|rarely|seldom|does\s+not|doesn['’]t)\s+(?:appears?|shows?\s+(?:up|herself)|"
@@ -3244,19 +3781,124 @@ HABIT_CLAUSE_RE = re.compile(
 _AWARE_AFTER_NEGATION_RE = re.compile(rf"\s+(?:to|by)\s+(?!{_VIEWER}\b)", re.I)
 
 
-def _absent_mention(ep, n, prompt, m, declared_only=False):
+def _present_after_scope(ep, n, prompt, m, entity=None, assume_her=False):
+    """V11.22: a negation scoped to a picture inside the scene ('is not visible in the photo') followed by her
+    presence in the room: the same sentence ('..., yet she stands behind him') or the next one ('She stands behind
+    the protagonist.') when 'she' can only mean this ghost (assume_her: or another woman in the frame)."""
+    a, b = _sentence_span(ep, n, m.start())
+    tail = prompt[m.end():b]
+    if QUALIFIED_ABSENCE_THEN_PRESENT_RE.match(tail):
+        return True
+    scope = SCOPED_NEGATION_RE.match(tail)
+    if not scope or entity is None:
+        return False
+    room = re.search(rf"^[^.;]{{0,40}}?(?:[;,]|\bbut\b|\byet\b)\s*(?:but\s+|yet\s+)?she\s+{_IN_THE_ROOM}",
+                     tail[scope.end():], re.I)
+    if room and (_pronoun_is_ghost(ep, n, entity) or assume_her or
+                 _she_beside_other(ep, n, entity, tail[scope.end() + room.end():])):
+        return True                  # "does not appear in the photo; she is in the room, right behind the protagonist"
+    nxt = next((sentence for x, y, sentence in ep.sentences[n] if x >= b), "")
+    return bool(SHE_PRESENT_RE.match(nxt)) and (
+        _pronoun_is_ghost(ep, n, entity) or _she_beside_other(ep, n, entity, nxt) or
+        (assume_her and (entity.approved or entity.kind == "FEMALE")))
+
+
+_PROTAGONIST_RE = re.compile(r"\bthe\s+(?:young\s+)?(?:protagonist|heroine|main\s+character)\b", re.I)
+
+
+def _she_beside_other(ep, n, entity, clause):
+    """V11.22: 'she' cannot be the women the clause places her next to: when every other person in frame n who may be
+    'she' (the story's women and unlearned names; _others_in, with no female word or person of unknown gender left:
+    "Riya's mother" is somebody else) is named right after the place or action, "She stands right behind Riya" (or
+    "behind the protagonist and Riya"; "behind the protagonist" for a female protagonist the frame does not name)
+    means the ghost."""
+    if not (entity.approved or entity.kind == "FEMALE"):
+        return False
+    women, names, anonymous = _others_in(ep, n, _without_ghost(ep, n, entity))
+    others = [c.pattern for c in women] + [re.compile(rf"\b{re.escape(name)}\b") for name in names]
+    if _lead_woman_unnamed(ep, n):
+        others.append(_PROTAGONIST_RE)       # a female protagonist the frame does not name: "behind the protagonist"
+    if anonymous or not others:
+        return False
+    where = re.search(r"\b(?:behind|beside|over|above|next\s+to|in\s+front\s+of|close\s+to|toward|towards|near|at|onto|"
+                      r"into|from|on|upon|against|around|grabs?|attacks?|chokes?|strangles?|seizes?|drags?|pulls?|"
+                      r"pushes?|bites?|scratches?|claws?|touches?|follows?|stalks?|hunts?)\s+(.{0,40})", clause, re.I)
+    return bool(where and all(o.search(where[1]) for o in others))
+
+
+# V11.22: a body seen from behind or turned away ("she faces the wall", "she is turned away", "only her back is
+# visible").
+BACK_VIEW_RE = re.compile(
+    r"\b(?:she|it)\s+(?:is\s+)?(?:still\s+)?(?:faces?|facing|turns?\s+away|turned\s+away|walks?\s+away|walking\s+away|"
+    r"looks?\s+away)\b|\bher\s+back\s+(?:is\s+)?(?:turned|to|toward|towards|visible|shown)\b|\bonly\s+her\s+back\b",
+    re.I)
+
+
+# V11.22: her face is said not to be seen ("her face is not shown", "her face is never seen", ", her face never
+# visible", "we never see her face").
+HIDDEN_FACE_RE = re.compile(
+    r"\b(?:her|its|the\s+ghost['’]s)\s+(?:[\w-]+\s+)?face\s+(?:(?:is|stays|remains)\s+)?(?:still\s+|completely\s+|"
+    r"always\s+)?"
+    r"(?:not\s+(?:shown|visible|seen|revealed|in\s+(?:the\s+)?(?:frame|shot|view))|never\s+(?:shown|seen|visible|"
+    r"revealed)|out\s+of\s+(?:frame|view|shot))|\b(?:her|its)\s+face\s+(?:cannot|can['’]t|could\s+not)\s+be\s+seen|"
+    r"\b(?:we|you|the\s+(?:viewer|audience|camera))\s+(?:never|do\s+not|don['’]t|cannot|"
+    r"can['’]t)\s+see\s+(?:her|its)\s+"
+    r"face\b", re.I)
+# V11.22: her body or her clothes are said not to be seen ("her clothes are not visible in the darkness", "her body is
+# not shown, only her face"): that image shows no costume and never becomes the GHOST_COSTUME_ANCHOR.
+_BODY_WORDS = (r"(?:body|clothes|clothing|garments?|dress|sar(?:ee|i)|outfit|attire|costume|robes?|gown|lehenga|"
+               r"wardrobe)")
+HIDDEN_BODY_RE = re.compile(
+    rf"\b(?:her|its|the\s+ghost['’]s)\s+(?:[\w-]+\s+)?{_BODY_WORDS}(?:\s+(?:and|or)\s+(?:her\s+)?(?:[\w-]+\s+)?"
+    rf"{_BODY_WORDS})?\s+(?:(?:is|are|stays?|remains?)\s+)?(?:still\s+|completely\s+|fully\s+|entirely\s+|always\s+)?"
+    r"(?:not\s+(?:shown|visible|seen|revealed|in\s+(?:the\s+)?(?:frame|shot|view))|never\s+(?:shown|seen|visible|"
+    r"revealed)|out\s+of\s+(?:frame|view|shot)|hidden|lost\s+in\s+(?:the\s+)?(?:darkness|dark|shadows?))", re.I)
+
+
+def _hidden_part(ep, n, prompt, m):
+    """V11.22: a part of the ghost named at m that is not shown while the same sentence, or the next one, places her in
+    the frame ("The ghost's face is not shown; she stands with her back to the camera", "... as she floats toward
+    him"): the PART_SUBJECT_NEGATED_RE match, or None. "The ghost's face is not shown." alone places nobody in the
+    frame and reads as in V11.21."""
+    a, b = _sentence_span(ep, n, m.start())
+    tail = prompt[m.end():b]
+    hit = PART_SUBJECT_NEGATED_RE.match(tail)
+    if hit is None:
+        return None
+    rest = tail[hit.end():]
+    if GHOST_BACK_RE.search(rest) or BACK_VIEW_RE.search(rest):
+        return hit                                         # ", her back turned to the camera", "; she faces the wall"
+    for she in re.finditer(r"\b(?:she|it)\b", rest, re.I):
+        clause = re.split(r"[;,]", rest[she.end():], maxsplit=1)[0]
+        if PRESENCE_RE.search(clause) and not NOT_NOW_RE.search(clause):
+            return hit
+    nxt = next((sentence for x, y, sentence in ep.sentences[n] if x >= b), "")
+    return hit if SHE_PRESENT_RE.match(nxt) or BACK_VIEW_RE.match(nxt) else None
+
+
+def _absent_mention(ep, n, prompt, m, declared_only=False, entity=None):
     """The ghost named at m is not in this image, read from its own clause (see GHOST_ABSENT_AFTER_RE).
     declared_only: only the explicit statements about the image (not V11.20's 'is gone', 'has vanished')."""
     a, b = _sentence_span(ep, n, m.start())
     tail, lead = prompt[m.end():b], prompt[a:m.start()]
     possessive = m[0][-2:] in ("'s", "’s") or tail[:2] in ("'s", "’s")
-    if HABIT_CLAUSE_RE.match(tail) or QUALIFIED_ABSENCE_THEN_PRESENT_RE.match(tail):
+    departed = DEPARTED_THEN_PRESENT_RE.match(tail)
+    if departed and re.search(r"\bshe\b", departed[0], re.I) and entity is not None and not _pronoun_is_ghost(
+            ep, n, entity):
+        departed = None                                    # "has left the room, and she stands alone": maybe Riya
+    if HABIT_CLAUSE_RE.match(tail) or _present_after_scope(ep, n, prompt, m, entity) or departed:
         return False                                       # "who never appears in daylight, stands at the window"
+    if possessive and _hidden_part(ep, n, prompt, m):
+        return False                                       # "the ghost's face is not shown; she stands ...": a part
+    if declared_only and SCOPED_NEGATION_RE.match(tail):
+        return False                                       # "does not appear in the photo": not about this image
     if (GHOST_ABSENT_AFTER_RE.match(tail) or GHOST_ABSENT_BEFORE_RE.search(lead) or
             (not possessive and VIEWER_NEVER_SEES_RE.search(lead))):
         return True
     if declared_only:
         return False
+    if TOLD_OF_RE.match(tail):
+        return True                                        # "is mentioned in the dialogue" (V11.22)
     near = prompt[m.end():m.end() + 50]
     old = NEGATION_AFTER_RE.search(near)
     if old and re.search(r"\bnot\s+(?:visible|shown)$", old[0], re.I) and _AWARE_AFTER_NEGATION_RE.match(
@@ -3276,15 +3918,118 @@ def _absent_mention(ep, n, prompt, m, declared_only=False):
 def _declared_absent(ep, n, entity):
     """A mention of the ghost in frame n states that it is not in this image ('The WO GALI ghost is not in this
     shot'): then no other mention of it in the frame shows it, unless a part of it is explicitly shown."""
+    return bool(_declared_absence(ep, n, entity))
+
+
+# V11.22: "he says that she ...", "Riya fears that she ...": reported, believed or feared, not this frame ("realizes
+# that she stands right behind him" is a fact of this frame).
+_REPORTED_THAT_RE = re.compile(
+    r"\b(?:says?|said|thinks?|thought|believes?|believed|claims?|claimed|insists?|insisted|knows?|knew|hopes?|hoped|"
+    r"fears?|feared|swears?|swore|whispers?|whispered|warns?|warned|explains?|explained|tells?\s+\w+|told\s+\w+|"
+    r"feels?|felt|is\s+sure|was\s+sure|dreams?|dreamt|dreamed|imagines?|imagined|remembers?|remembered|"
+    r"learns?|learnt|learned|hears?|heard|reads?|adds?|added)\s+that\s*$", re.I)
+
+
+def _she_subjects(ep, n, entity, prompt, assume_her=False):
+    """V11.22: 'she' as the subject of a clause after a mention of this ghost in frame n, when 'she' can only mean the
+    ghost (the only woman in the frame). With another woman in the frame nothing is resolved; assume_her lists the
+    clauses anyway, to find the ones whose meaning depends on who 'she' is (see _unsure_pronoun)."""
+    named = [m for rx in entity.res for m in rx.finditer(prompt) if not _policy_sentence(ep, n, m.start())]
+    female = entity.approved or entity.kind == "FEMALE"
+    if not named or not (_pronoun_is_ghost(ep, n, entity) or (assume_her and female)):
+        return []
+    first = min(m.start() for m in named)
+    out = []
+    for m in SHE_SUBJECT_RE.finditer(prompt, first):
+        hit = re.compile(r"she\b", re.I).match(prompt, m.start("she"))
+        if (hit is not None and not _policy_sentence(ep, n, hit.start()) and
+                not _REPORTED_THAT_RE.search(prompt[max(0, hit.start() - 60):hit.start()])):
+            out.append(hit)
+    return out
+
+
+# V11.22: a woman hidden before "no part of her is visible" ("Riya is completely hidden; no part of her ...").
+_CONCEALED_RE = re.compile(r"\b(?:hides?|hiding|hidden|crouch(?:es|ing)?\s+(?:behind|under|beneath|inside)|"
+                           r"sleeps?\s+under|lies\s+under|lying\s+under|curl(?:s|ed)?\s+up\s+(?:under|beneath|behind|"
+                           r"inside)|covered|buried|wrapped|"
+                           r"concealed|tucked|huddles?\s+(?:under|behind|beneath))\b", re.I)
+# ... and a 'her' that somebody looks for ("Riya cannot see her", "Riya searches the room, but").
+_SEES_HER_RE = re.compile(r"\b(?:see|sees|seeing|find|finds|notice|notices|spot|spots)\s+her\b|\b(?:stares?|staring|"
+                          r"looks?|looking|searches|searching|search|peers?|peering|gazes?|scans?|checks?)\b[^;]*\b"
+                          r"(?:yet|but|however|though)\b[\s,]*$", re.I)
+
+
+def _to_a_person(ep, text):
+    """V11.22: text opens with "to/by <a person>" ("visible to the guard", "by Riya"); not "to the naked eye" or "by
+    the dim candlelight"."""
+    m = re.match(rf"\s+(?:to|by)\s+(?!{_VIEWER}\b)((?:the\s+|his\s+|her\s+|their\s+|an?\s+)?(?:[\w'’-]+\s+){{0,3}}"
+                 r"[\w'’-]+)", text, re.I)
+    if not m:
+        return False
+    # the head of the phrase: "the light of his torch" is a light, "the protagonist's flashlight" a flashlight
+    who = re.split(r"\s+(?:of|from|in|on|at|with|through|under|behind|near|and|as|while|who|which|that)\b", m[1],
+                   maxsplit=1, flags=re.I)[0]
+    who = re.sub(r"^.*['’]s\s+", "", who)
+    if re.search(r"\b(?:light|lights|glow|gleam|beam|lamp|lamps|lantern|lanterns|torch|flashlight|candle|candles|"
+                 r"candlelight|moonlight|torchlight|lamplight|eye|eyes|camera|lens|darkness|shadows?|mist|fog|"
+                 r"smoke)\b", who, re.I):
+        return False
+    return bool(PERSON_PHRASE_RE.search(who) or NEUTRAL_PERSON_RE.search(who) or _FEMALE_IN_FRAME_RE.search(who) or
+                GHOST_MALE_RE.search(who) or any(c.pattern.search(who) for c in ep.characters.values()) or
+                GENERIC_GHOST_RE.search(who) or any(rx.search(who) for e in ep.ghosts for rx in e.res) or
+                re.search(r"\b[A-Z][a-z]{2,}\b", who))
+
+
+def _declared_absence(ep, n, entity, assume_her=False):
+    """The words that state the ghost is not in this image, or ''. A mention ('The WO GALI ghost is not in this shot'),
+    a clause whose subject 'she' can only mean her ('She remains off-screen.') or 'No part of her is visible' (V11.22).
+    No other mention of her in the frame then shows her, unless a part of her is explicitly shown.
+    assume_her: also read 'she' and 'her' after her first mention as her although another woman is in the frame."""
     prompt = _masked(ep.items[n])
-    for rx in entity.res:
-        for m in rx.finditer(prompt):
-            if _policy_sentence(ep, n, m.start()):
-                continue
-            if (_absent_mention(ep, n, prompt, m, declared_only=True) and
-                    not _contrast_part(*_part_window(ep, n, prompt, m), entity=entity, ep=ep, n=n)):
-                return True
-    return False
+    candidates = [m for rx in entity.res for m in rx.finditer(prompt)]
+    sure = _pronoun_is_ghost(ep, n, entity)
+
+    def somebody_else(pos):
+        # assume_her: "Riya is completely hidden; no part of her is visible": a woman hidden in the sentence before the
+        # pronoun, and no mention of the ghost there, makes the pronoun hers (not "Riya cannot see her; no part of
+        # her").
+        a, _ = _sentence_span(ep, n, pos)
+        before = _without_ghost(ep, n, entity)[a:pos]
+        return (not any(a <= m.start() < pos for m in candidates) and _CONCEALED_RE.search(before) is not None and
+                not _SEES_HER_RE.search(before) and any(_others_in(ep, None, before)))
+
+    def ghost_by_binding(pos):
+        # "Riya cannot see her; no part of her is visible", "Riya searches the room, but no part of her is visible":
+        # with Riya the only other 'she' in the frame, the 'her' Riya looks for is the ghost.
+        a, _ = _sentence_span(ep, n, pos)
+        women, names, anonymous = _others_in(ep, n, _without_ghost(ep, n, entity))
+        return (not anonymous and len(women) + len(names) == 1 and
+                _SEES_HER_RE.search(_without_ghost(ep, n, entity)[a:pos]) is not None)
+
+    for m in candidates + _she_subjects(ep, n, entity, prompt, assume_her):
+        if _policy_sentence(ep, n, m.start()):
+            continue
+        if not sure and m[0].lower() == "she" and somebody_else(m.start()):
+            continue
+        if (_absent_mention(ep, n, prompt, m, declared_only=True, entity=entity) and
+                not _contrast_part(*_part_window(ep, n, prompt, m), entity=entity, ep=ep, n=n)):
+            a, b = _sentence_span(ep, n, m.start())
+            return " ".join(prompt[m.start():b].split())[:120]
+    first = min((m.start() for m in candidates if not _policy_sentence(ep, n, m.start())), default=len(prompt))
+    for a, b, sentence in ep.sentences[n]:
+        if _policy_sentence(ep, n, a):
+            continue
+        for hit in NO_PART_RE.finditer(_masked(sentence)):
+            if _to_a_person(ep, sentence[hit.end():]):
+                continue                                   # "no part of her is visible to the guard": hidden from him
+            who = hit["who"] or hit["who2"] or ""
+            her = who.lower() == "her" and (sure or ghost_by_binding(a + hit.start()) or (
+                assume_her and (entity.approved or entity.kind == "FEMALE") and a + hit.start() > first and
+                not somebody_else(a + hit.start())))
+            if her or _names_ghost(who, entity):
+                clause = re.split(r"[;:]", sentence[hit.start():], maxsplit=1)[0]
+                return " ".join(clause.split())[:120] if who.lower() == "her" else " ".join(sentence.split())[:120]
+    return ""
 
 
 def _frame_person(phrase, ep):
@@ -3326,6 +4071,58 @@ def _frame_excludes(ep, n, entity):
     return False
 
 
+def _lead_woman_unnamed(ep, n):
+    """V11.22: the story's main character is a woman whom frame n does not name (a learned main character, or a woman
+    described in IMG-01 unless IMG-01 names a learned woman whom frame n names too): its 'she' may be her."""
+    women = [c for c in ep.characters.values() if not c.ghost and any(FEMALE_PERSON_RE.search(d) for d in c.descs)]
+    if any(c.main and not ep.mentions(n, c) for c in women):
+        return True
+    if n == 1 or 1 not in ep.items or any(ep.mentions(1, c) and ep.mentions(n, c) for c in women):
+        return False                 # IMG-01's woman is named in frame n too ("She stands right behind Riya")
+    base = _masked(ep.items[1])
+    for e in ep.ghosts:
+        for rx in e.res:
+            base = rx.sub(lambda x: " " * len(x[0]), base)
+    return bool(_FEMALE_IN_FRAME_RE.search(base))
+
+
+def _rescue(ep, n, entity, prompt, m):
+    """V11.22: a mention of the ghost as a sound or a story ('The scream of the ghost fills the corridor') that the
+    same sentence goes on to show ('; her furious face looms inches from his'). -> 'ghost' (a sighting), 'other' (the
+    'she'/'her' is the woman named before it in the sentence: "Riya's mother talks about the ghost as she sits"),
+    'unclear' (somebody else in the frame may be 'she': a diagnostic) or None (nothing shows her: "Only the sound of
+    the ghost is heard as she ...", "as she wails", "as she walks across the floor above")."""
+    a, b = _sentence_span(ep, n, m.start())
+    rest = prompt[m.end():b]
+    acts = SHE_ACTS_RE.search(rest)
+    if acts is None:
+        return None
+    own = acts[0] + re.split(r"[;,.]|\b(?:while|and|but|as)\b", rest[acts.end():], maxsplit=1)[0]
+    if OFFSTAGE_RE.search(own) and not _ENTRANCE_RE.search(own):
+        return None                                        # "as she walks across the floor above"
+    upto = m.end() + acts.start() + re.match(r"(?:[;,:]|\w+)\s*", acts[0]).end()
+    if _REPORTED_THAT_RE.search(prompt[max(a, upto - 60):upto]):
+        return None                                        # "his grandfather says that she stands at the well"
+    after = rest[acts.start():]
+    if NOT_NOW_RE.search(re.split(r"[;.]", after[1:], maxsplit=1)[0]) or REPORTED_SPEECH_RE.search(after):
+        return None                                        # "as she walks the corridors every night"
+    if re.match(r"\W*only\b", prompt[a:m.start()], re.I) and re.match(r"\W*(?:is|are)\s+(?:only\s+)?heard\b",
+                                                                     rest, re.I):
+        return "unclear"                                   # "Only the whisper of the ghost is heard as she stands ..."
+    if acts[0].startswith(":") and SPEECH_BEFORE_COLON_RE.search(prompt[a:m.end() + acts.start() + 1]):
+        return "unclear"                                   # "understands the warning about the ghost: she stands ..."
+    if _pronoun_is_ghost(ep, n, entity) or _she_beside_other(ep, n, entity, after):
+        return "ghost"
+    pron = m.end() + acts.start() + re.search(r"\b(?:she|her)\b", acts[0], re.I).start()
+    ghostly = _GHOSTLY_ACTION_RE.search(acts[0]) or GHOSTLY_PART_RE.search(acts[0])
+    before = _without_ghost(ep, n, entity)[a:pron]
+    women, names, anonymous = _others_in(ep, None, before)
+    named_woman = any(re.search(rf"\b{re.escape(x)}\b[^.;:!?]{{0,30}}?\b(?:her|herself)\b", before) for x in names)
+    if not ghostly and (women or named_woman or _FEMALE_IN_FRAME_RE.search(before)):
+        return "other"               # a woman named before 'she' in the sentence: "Riya tells her roommate ... as she"
+    return "unclear"
+
+
 def _entity_mentions(ep, n, entity):
     """Visible-candidate mentions of one ghost in one prompt (policy lines, negations, memories and mentions the
     image does not show removed)."""
@@ -3336,7 +4133,11 @@ def _entity_mentions(ep, n, entity):
             if _policy_sentence(ep, n, m.start()) or NEGATION_BEFORE_RE.search(prompt[max(0, m.start() - 40):m.start()]):
                 dropped.append((m.start(), m.end()))
                 continue
-            if (_absent_mention(ep, n, prompt, m) and
+            if (NONVISUAL_LEAD_RE.search(prompt[max(0, m.start() - 60):m.start()]) and
+                    _rescue(ep, n, entity, prompt, m) != "ghost"):
+                dropped.append((m.start(), m.end()))       # "Only the sound of the ghost is heard" (V11.22)
+                continue
+            if (_absent_mention(ep, n, prompt, m, entity=entity) and
                     not _contrast_part(*_part_window(ep, n, prompt, m), entity=entity, ep=ep, n=n)):
                 dropped.append((m.start(), m.end()))
                 continue
@@ -3411,8 +4212,18 @@ def _mention_visibility(ep, n, m, res, entity=None):
     possessive = m[0][-2:] in ("'s", "’s") or tail[:2] in ("'s", "’s")
     face = bool(GHOST_FACE_BEFORE_RE.search(lead[-30:]) or (possessive and GHOST_FACE_AFTER_RE.match(tail)) or
                 re.match(r"\s+face\b", tail) or TURN_FACE_RE.match(tail))          # "a gaunt ghost face"
+    # V11.22: a hidden part of a present ghost ("the ghost's face is not shown; she stands with her back to the
+    # camera").
+    hidden_part = _hidden_part(ep, n, _masked(prompt), m) if possessive else None
+    if hidden_part and hidden_part["part"].lower() in _FACE_PARTS:
+        return "BODY", True, False
+    negated = PART_SUBJECT_NEGATED_RE.match(tail) if possessive else None
+    if negated and negated["part"].lower() in _FACE_PARTS:
+        face, hidden_face = False, True                    # V11.22: "the ghost's face is never shown": no face seen
+    # V11.22: absent from a picture inside the scene, then present in the room: read the rest of the clause.
+    present_in_room = _present_after_scope(ep, n, _masked(prompt), m, entity)
     # Not in the image itself, or behind a door or window, while a contrast clause shows one part of it: that part.
-    absent = _absent_mention(ep, n, _masked(prompt), m)
+    absent = _absent_mention(ep, n, _masked(prompt), m, entity=entity)
     if absent or GHOST_BEYOND_AFTER_RE.match(tail):
         part = (_contrast_part(*_part_window(ep, n, _masked(prompt), m), entity=entity, ep=ep, n=n) if absent else
                 _contrast_part(tail, entity=entity, ep=ep, n=n))
@@ -3420,7 +4231,8 @@ def _mention_visibility(ep, n, m, res, entity=None):
             return part, False, False
         if absent:
             return "NONE", False, False
-    if GHOST_HIDDEN_AFTER_RE.match(tail) and not GHOST_BACK_RE.search(tail[:60]):
+    if (GHOST_HIDDEN_AFTER_RE.match(tail) and not GHOST_BACK_RE.search(tail[:60]) and not hidden_part and
+            not present_in_room):
         return "HIDDEN", hidden_face, False
     obj = GHOST_OBJECT_AFTER_RE.match(tail) if possessive else None
     if obj and not GHOST_PART_AFTER_RE.match(tail) and not GHOST_FACE_AFTER_RE.match(tail):
@@ -3433,10 +4245,10 @@ def _mention_visibility(ep, n, m, res, entity=None):
         level = ("SHADOW" if word in ("shadow", "silhouette", "shape", "outline", "blur") else
                  "REFLECTION" if word == "reflection" else "PARTIAL")
         return level, hidden_face, False
-    if GHOST_PART_AFTER_RE.match(tail) and not GHOST_FACE_AFTER_RE.match(tail):
+    if GHOST_PART_AFTER_RE.match(tail) and not GHOST_FACE_AFTER_RE.match(tail) and not hidden_part:
         return "PARTIAL", hidden_face, False
-    if REFLECTION_CUE_RE.search(lead) or REFLECTION_AFTER_RE.match(tail):
-        return "REFLECTION", hidden_face, face
+    if (REFLECTION_CUE_RE.search(lead) or REFLECTION_AFTER_RE.match(tail)) and not present_in_room:
+        return "REFLECTION", hidden_face, face             # (V11.22: not the mirror she is absent from)
     near = clause_lead[-90:] + " " + tail[:90]
     if CLOSE_UP_RE.search(sentence):
         if BODY_PART_WORD_RE.search(near) and not face:
@@ -3458,23 +4270,48 @@ def ghost_sighting(ep, n, entity):
     and, when its face is seen, whether its own clauses describe a furious or a calm face."""
     mentions = _entity_mentions(ep, n, entity)
     if not mentions:
-        return Sighting(entity)
+        # V11.22: named only as a memory, a sound or a story, then placed in the frame by a clause whose subject 'she'
+        # can only mean her ("The protagonist remembers the ghost; she stands behind him now").
+        mentions = _she_present(ep, n, entity)
+        if not mentions:
+            out = Sighting(entity)
+            out.diagnostic = _unclear_part(ep, n, entity) or _unsure_pronoun(ep, n, entity, shown=False)
+            return out
     found = [_mention_visibility(ep, n, m, entity.res, entity) for m in mentions]
     # A frame that shows only somebody else (or no supernatural figure), or that states the ghost is not in it, keeps
-    # only explicitly shown parts of the ghost.
-    excluded = None
+    # only explicitly shown parts of the ghost; a mention that says she is visible or (V11.22) places her right next to
+    # somebody contradicts it (a diagnostic).
+    excluded, declared, conflicts = None, "", []
     keep = []
     for i, (level, _, _) in enumerate(found):
         if level == "NONE":
             continue
         if level not in ("REFLECTION", "SHADOW", "PARTIAL", "HIDDEN"):
             if excluded is None:
-                excluded = _frame_excludes(ep, n, entity) or _declared_absent(ep, n, entity)
+                declared = _declared_absence(ep, n, entity)
+                excluded = _frame_excludes(ep, n, entity) or bool(declared)
             if excluded:
+                said = _explicitly_visible(ep, n, mentions[i])
+                beside = "" if said else _placed_beside(ep, n, mentions[i])
+                if said or beside:
+                    conflicts.append((said, beside))
                 continue
         keep.append(i)
-    if not keep:
-        return Sighting(entity)
+    diagnostic = ""
+    if conflicts:
+        why = f'"{declared}"' if declared else "only somebody else (or nothing supernatural) is in the frame"
+        said, beside = conflicts[0]
+        what = (f'also that it is visible ("{said}")' if said else
+                f'also places it right next to somebody in the image ("{beside}")')
+        diagnostic = (f"contradictory ghost visibility: IMG-{n:02d} says {entity.label} is not in the image ({why}) "
+                      f"and {what}")
+    elif any(found[i][0] not in ("REFLECTION", "SHADOW", "PARTIAL", "HIDDEN") for i in keep):
+        diagnostic = _unsure_pronoun(ep, n, entity, shown=True)
+    if diagnostic or not keep:
+        # Nothing is guessed: no ghost file and no anchor from an image whose ghost visibility is unclear.
+        out = Sighting(entity)
+        out.diagnostic = diagnostic
+        return out
     mentions, found = [mentions[i] for i in keep], [found[i] for i in keep]
     levels = [level for level, _, _ in found]
     vis = max(levels, key=lambda v: VIS_RANK[v])
@@ -3510,6 +4347,9 @@ def ghost_sighting(ep, n, entity):
     vtext = " ".join(_ghost_clauses(ep, chunk, entity.res, resume=sole) for chunk in seen_chunks)
     # The later cue wins: "her back to Ravi at first, then turns to face him" shows the face.
     back_at = max((m.end() for m in GHOST_BACK_RE.finditer(vtext)), default=-1)
+    # V11.22: "...; her face is not shown", "We never see her face" in a sentence about her: no face anchor from it,
+    # also when 'her' may be somebody else (a missed face anchor only adds G01 later; a wrong one copies a face).
+    back_at = max([back_at] + [m.end() for m in HIDDEN_FACE_RE.finditer(" ".join(chunks))])
     face_at = max((m.end() for m in FACE_DESC_RE.finditer(vtext)), default=-1)
     back = back_at > face_at
     face_shown = "FACE" in levels or any(f for _, _, f in found) or face_at > back_at
@@ -3522,6 +4362,10 @@ def ghost_sighting(ep, n, entity):
         anchor = "BODY"
     elif anchor == "BODY" and face_shown:
         anchor = "FULL"
+    # V11.22: "...; her clothes are not visible in the darkness", "her body is not shown, only her face": no body is
+    # seen, so no costume anchor (a missed one only adds G03 later; a wrong one copies a garment nobody saw).
+    if HIDDEN_BODY_RE.search(" ".join(chunks)):
+        vis, anchor = ({"FULL": "FACE", "BODY": "PARTIAL"}.get(level, level) for level in (vis, anchor))
     furious_face, calm_face = _cue(FURIOUS_FACE_RE, gtext), _cue(CALM_FACE_RE, gtext)
     if furious_face or calm_face:
         furious, basis = furious_face and not calm_face, ("face described as furious" if furious_face else
@@ -3533,7 +4377,173 @@ def ghost_sighting(ep, n, entity):
     evidence = f"{entity.label}: {vis.lower()} ({', '.join(sorted(set(levels)))})"
     s = Sighting(entity, vis, furious, calm_face and furious_face, basis, evidence, anchor)
     s.face_shown = face_shown and vis in FACE_SEEN
+    s.diagnostic = diagnostic
     return s
+
+
+
+# Pictures, dreams and memories: a 'she' clause there shows nothing in the room.
+SHE_ELSEWHERE_RE = re.compile(r"\b(?:photo|photograph|picture|painting|portrait|poster|mirror|screen|video|dream|"
+                              r"dreams|"
+                              r"memory|memories|flashback|imagination|story|letter|diary)s?\b", re.I)
+
+
+def _she_present(ep, n, entity, assume_her=False):
+    """V11.22: clauses whose subject 'she' means this ghost and that place her in the frame (an action or a position,
+    not in a picture, dream or memory): she is the only woman in the frame, or the clause puts her next to the one
+    other woman ('she stands right behind Riya'); assume_her: any 'she'. Used only when no mention of her by name can
+    show her."""
+    prompt = _masked(ep.items[n])
+    sole = _pronoun_is_ghost(ep, n, entity)
+    told = [x for rx in entity.res for x in rx.finditer(prompt)
+            if NONVISUAL_LEAD_RE.search(prompt[max(0, x.start() - 60):x.start()])]
+    out = []
+    for m in _she_subjects(ep, n, entity, prompt, assume_her=True):
+        a, b = _sentence_span(ep, n, m.start())
+        if any(a <= x.start() < m.start() for x in told):
+            continue                                       # "Only the whisper of the ghost is heard as she ..."
+        clause = re.split(r"[;,]", prompt[m.end():b], maxsplit=1)[0]
+        if (SPEECH_BEFORE_COLON_RE.search(prompt[a:m.start()]) or REPORTED_SPEECH_RE.search(prompt[m.end():b]) or
+                STORY_FRAME_BEFORE_RE.search(re.split(r"[;:]", prompt[a:m.start()])[-1])):
+            continue                                       # what somebody says ("warns him ...: she", "..., they say")
+        if re.match(r"\s+(?:was|were|had|would|used\s+to)\b", prompt[m.end():b], re.I):
+            continue                                       # "she was standing right behind him that night"
+        if OFFSTAGE_RE.search(clause) and not _ENTRANCE_RE.search(clause):
+            continue                                       # "She is behind the locked door."
+        if not (sole or assume_her or _she_beside_other(ep, n, entity, clause)):
+            continue                                       # "she" may be the other woman
+        if (PRESENCE_RE.search(clause) and not SHE_ELSEWHERE_RE.search(clause) and not NOT_NOW_RE.search(clause) and
+                not _absent_mention(ep, n, prompt, m, entity=entity)):
+            out.append(m)
+    return out
+
+
+def _unclear_part(ep, n, entity):
+    """V11.22: the frame says the ghost is not in it and goes on with a part that may be hers or anybody's ("The ghost
+    is off-screen, one long grey hand reaching out from under the bed"): a diagnostic, or ''."""
+    prompt = _masked(ep.items[n])
+    for m in (m for rx in entity.res for m in rx.finditer(prompt)):
+        if _policy_sentence(ep, n, m.start()) or not _absent_mention(ep, n, prompt, m, entity=entity):
+            continue
+        tail, following = _part_window(ep, n, prompt, m)
+        loose = _ownerless_part(tail, following)
+        if loose is not None and loose[1] == "unclear" and not _contrast_part(tail, following, entity, ep, n):
+            words = " ".join(loose[0][0].strip(" ,;:").split())[:120]
+            return (f'unclear ghost visibility: IMG-{n:02d} says {entity.label} is not in the image, but "{words}" may '
+                    "be a part of it or of somebody else")
+    return ""
+
+
+def _maybe_woman(c):
+    """A character of the story who may be 'she': a woman, or a character of unknown gender."""
+    return not c.ghost and (not c.descs or any(FEMALE_PERSON_RE.search(d) for d in c.descs) or
+                            not any(GHOST_MALE_RE.search(d) for d in c.descs))
+
+
+def _unsure_pronoun(ep, n, entity, shown):
+    """V11.22: a 'she' or 'her' statement that would decide this ghost's visibility in frame n if it meant her, while
+    another woman (or a person of unknown gender) in the frame makes it ambiguous: a diagnostic, or ''. Nothing is
+    guessed: the plan stops with the words to rewrite.
+    shown: a mention of her by name shows her, and the statement would hide her ('No part of her is visible', 'She is
+    not in this shot'). Otherwise the statement would place her in the frame after a mention that does not show her
+    ('... is not visible in the mirror. She stands in the doorway.'); it counts only when her name is the subject of
+    its clause and no other woman is named between her name and 'she' ("Riya talks about the ghost; she sits down"
+    is Riya)."""
+    prompt = _masked(ep.items[n])
+    named = sorted((m for rx in entity.res for m in rx.finditer(prompt) if not _policy_sentence(ep, n, m.start())),
+                   key=lambda m: m.start())
+    if not named or not (entity.approved or entity.kind == "FEMALE"):
+        return ""
+    women, names, _ = _others_in(ep, n, _without_ghost(ep, n, entity))
+    people = [c.label for c in women] + names
+    who = (" or ".join(people[:2]) if people else "the story's female protagonist" if _lead_woman_unnamed(ep, n) else
+           "another person in the frame")
+    if not shown and not (_declared_absence(ep, n, entity) or _frame_excludes(ep, n, entity)):
+        for m in named:              # "The scream of the ghost wakes the protagonist; her shadow falls across the bed"
+            if (NONVISUAL_LEAD_RE.search(prompt[max(0, m.start() - 60):m.start()]) and
+                    _rescue(ep, n, entity, prompt, m) == "unclear"):
+                a, b = _sentence_span(ep, n, m.start())
+                acts = SHE_ACTS_RE.search(prompt, m.end(), b)
+                words = " ".join(prompt[acts.start():b].strip(" ,;:").split())[:120]
+                return (f'unclear ghost visibility: IMG-{n:02d} names {entity.label} only as a sound or a story, but '
+                        f'"{words}" may show it, be what somebody says, or be about {who}')
+    if _pronoun_is_ghost(ep, n, entity):
+        return ""
+    if shown:
+        words = _declared_absence(ep, n, entity, assume_her=True)
+        return (f'unclear ghost visibility: IMG-{n:02d} shows {entity.label} by name, but "{words}" may be about '
+                f"{who} instead") if words else ""
+    if _declared_absence(ep, n, entity) or _frame_excludes(ep, n, entity):
+        return ""                    # "is only heard. She stands ...": the statement hides her whoever 'she' is
+
+    def woman_between(m, pos):
+        return any(_others_in(ep, None, _without_ghost(ep, n, entity)[m.end():pos]))
+
+    def subject(m):
+        # The longest mention ending here ("The WO GALI ghost", not its last word "ghost") opens its clause.
+        start = min(x.start() for x in named if x.end() == m.end())
+        a, _ = _sentence_span(ep, n, start)
+        lead = re.split(r"[;,:]|\b(?:and|but|while|as|when|then)\b", prompt[a:start])[-1]
+        return re.fullmatch(r"\W*(?:(?:only|then|now|suddenly|meanwhile|later|still)\W+)*(?:the|a|an|this|that)?\s*",
+                            lead, re.I) is not None
+
+    clauses = []
+    for m in named:                  # "... is not visible in the mirror." and then "She stands in the doorway."
+        if (not _present_after_scope(ep, n, prompt, m, entity) and
+                _present_after_scope(ep, n, prompt, m, entity, assume_her=True)):
+            end = _sentence_span(ep, n, m.start())[1]
+            same = re.search(r"\bshe\b", prompt[m.end():end], re.I)
+            clauses.append((m, m.end() + same.start() if same else
+                            next((x for x, y, _ in ep.sentences[n] if x >= end), None)))
+    for s in _she_present(ep, n, entity, assume_her=True):      # "... is only heard. She stands in the doorway."
+        clauses.append((max((m for m in named if m.end() <= s.start()), key=lambda m: m.end(), default=None),
+                        s.start()))
+    for m, pos in clauses:
+        if m is None or pos is None or not subject(m) or woman_between(m, pos):
+            continue
+        a, b = _sentence_span(ep, n, pos)
+        words = " ".join(prompt[pos:b].split())[:120]
+        return (f'unclear ghost visibility: IMG-{n:02d} does not show {entity.label} where it is named, but "{words}" '
+                f"may place it in the frame or be about {who}")
+    return ""
+
+
+def _explicitly_visible(ep, n, m):
+    """V11.22: the clause of mention m says in so many words that the ghost is visible ('full body visible', 'is
+    clearly visible'), or ''. Negated or partial wording ('not fully visible', 'half visible') does not count."""
+    prompt = _masked(ep.items[n])
+    a, b = _sentence_span(ep, n, m.start())
+    if any(x.start() <= m.start() < x.end() for x in NO_PART_RE.finditer(prompt, a, b)):
+        return ""                                          # "Nothing of the ghost is visible": an absence
+    clause = re.split(r";", prompt[m.end():b], maxsplit=1)[0]
+    for hit in EXPLICIT_VISIBLE_RE.finditer(clause):
+        if not re.search(r"\b(?:not|never|no|nor|n['’]t|half|partly|partially|barely|hardly)\s+(?:\w+\s+)?$",
+                         clause[:hit.start()], re.I):
+            return " ".join((prompt[m.start():m.end()] + clause[:hit.end()]).split())[:120]
+    return ""
+
+
+# V11.22: right next to a person ("Behind him, the ghost ...", "... leans close to his ear", "stands right behind the
+# protagonist"), and words that keep her unseen there ("hidden", "unseen", "in the shadows").
+BESIDE_SOMEBODY_RE = re.compile(
+    r"\b(?:behind|beside|next\s+to|close\s+to|over|inches\s+from|in\s+front\s+of|at)\s+(?:him|her|them|the\s+"
+    r"protagonist|(?:his|her|their)\s+(?:ear|ears|neck|shoulders?|back|face|side|bed))\b", re.I)
+UNSEEN_THERE_RE = re.compile(r"\b(?:hidden|unseen|invisible|concealed|somewhere|out\s+of\s+(?:sight|view|frame)|"
+                             r"off[\s-]?(?:screen|camera)|in(?:to)?\s+(?:the\s+)?(?:[\w-]+\s+)?(?:shadows?|dark|"
+                             r"darkness|gloom))\b", re.I)
+
+
+def _placed_beside(ep, n, m):
+    """V11.22: the sentence of mention m places the ghost right next to somebody with a verb of presence ("Only the
+    protagonist is visible. Behind him, the ghost leans close to his ear."): its words, or ''. In a frame that shows
+    only somebody else this contradicts the frame and is a diagnostic, never a silent absence."""
+    prompt = _masked(ep.items[n])
+    a, b = _sentence_span(ep, n, m.start())
+    lead, clause = prompt[a:m.start()], re.split(r";", prompt[m.end():b], maxsplit=1)[0]
+    if (PRESENCE_RE.search(clause) and (BESIDE_SOMEBODY_RE.search(lead) or BESIDE_SOMEBODY_RE.search(clause)) and
+            not UNSEEN_THERE_RE.search(lead + clause) and not NOT_NOW_RE.search(lead + clause)):
+        return " ".join((lead + prompt[m.start():m.end()] + clause).split())[:120]
+    return ""
 
 
 def _loud_attack(text):
@@ -3716,7 +4726,9 @@ The live state file also keeps, per image:
                          {agent_version, scene_prompt, scene_prompt_sha256, message_sha256,
                           references [{id, sha256}], dependencies, thumbnail_design, thumbnail_text_mode,
                           thumbnail_text_sha256, geometry}}  compared before an existing image is kept;
-                         approved (V11.21): when the owner approved the image as it is with --approve EP:IMG
+                         approved (V11.21): when the owner approved the image as it is with --approve EP:IMG; it
+                         holds only for the file whose sha256 the record carries (V11.22): a later replacement of
+                         the wrong geometry needs its own --approve
   not_eligible_as_reference  {IMG-NN: reason} saved images kept on disk that never guide another image (V11.21):
                          kept with a mismatch to the current requirement (for example the output geometry) and not
                          approved by the owner. Replace, delete (generated again) or --approve EP:IMG them
@@ -3996,13 +5008,35 @@ SIZE_ONLY_BEFORE_RE = re.compile(
     r"besides|apart\s+from|save)\s+(?:(?:a|an|the|this|one|exactly)\s+)?$", re.I)
 SIZE_PROHIBITED_AFTER_RE = re.compile(
     r"^\s*(?:pixels?|px)?\s*(?:is|are)\s+(?:not\s+(?:allowed|accepted|acceptable|permitted|wanted|used)|forbidden|"
-    r"prohibited|wrong|rejected|banned)\b", re.I)
+    r"prohibited|wrong|rejected|banned)\b|"
+    # V11.22: "(720x1280 must be rejected)", "720x1280 must not be used"
+    r"^\s*(?:pixels?|px)?\s*(?:must|should|will)\s+(?:(?:not|never)\s+be\s+(?:used|output|generated|accepted|allowed|"
+    r"delivered)|be\s+(?:rejected|refused|avoided|excluded))\b", re.I)
 # A size of something else: a reference, source, example, earlier version or resize ("Reference image is 768x1024")
 SIZE_NOT_OUTPUT_BEFORE_RE = re.compile(
     r"\b(?:reference|ref|source|original|input|uploaded|upload|attached|attachment|example|e\.g|for\s+example|"
     r"for\s+instance|such\s+as|like|previous(?:ly)?|earlier|old|older|legacy|historical|used\s+to\s+be|was|were|"
-    r"from|resiz\w*|rescal\w*|downscal\w*|upscal\w*|scal(?:e|ed|ing)|crop\w*|convert\w*)\b[^.;:,]{0,40}$", re.I)
-SIZE_NOT_OUTPUT_AFTER_RE = re.compile(r"^\s*(?:pixels?\s+|px\s+)?(?:reference|source|original|input)\b", re.I)
+    r"from|resiz\w*|rescal\w*|downscal\w*|upscal\w*|scal(?:e|ed|ing)|crop\w*|convert\w*)\b[^.;:,]{0,40}$|"
+    # V11.22: a size the prompt says to ignore ("Ignore the 768x1024 size", "regardless of the 768x1024 input"); not
+    # "Ignore any other size and output exactly 1080x1920"
+    r"\b(?:ignor\w*|disregard\w*|discard\w*|regardless\s+of|irrespective\s+of)\s+(?:the\s+|its\s+|this\s+|that\s+|"
+    r"an?\s+)?(?:(?:original|source|input|old|existing|current|uploaded|attached|reference)\s+)?$|"
+    # V11.22: a label of the input ("Input: 768x1024", "Source image size: 768x1024")
+    r"\b(?:input|source|reference|ref|original|uploaded|upload|attached|attachment)(?:\s+(?:image|photo|picture|file|"
+    r"frame|size|resolution|dimensions?|format))*\s*[:=]\s*(?:(?:a|an|the)\s+)?$", re.I)
+SIZE_NOT_OUTPUT_AFTER_RE = re.compile(
+    r"^\s*(?:pixels?\s+|px\s+)?(?:reference|source|original|input)\b|"
+    # V11.22: "768x1024 size of the original image", "768x1024 from the source photo"; not "exactly 1080x1920 pixels in
+    # the original vertical format" (the format of the output)
+    r"^\s*(?:pixels?\s+|px\s+)?(?:(?:size|resolution|dimensions?)\s+)?(?:of|from)\s+(?:the\s+|an?\s+|this\s+|that\s+|"
+    r"its\s+|her\s+|his\s+)?(?:original|source|input|reference|uploaded|attached|old|older|previous|earlier|legacy|"
+    r"existing)\s+(?:[\w-]+\s+)?(?:image|images|photo|photos|photograph|picture|file|frame|poster|scan|screenshot|"
+    r"version|upload|reference|drawing)\b|"
+    # V11.22: "at 768x1024 in the attached reference photo"
+    r"^\s*(?:pixels?\s+|px\s+)?(?:in|on)\s+(?:the\s+|this\s+|that\s+)?(?:attached|uploaded|original|source|input|"
+    r"reference)\s+(?:[\w-]+\s+)?(?:image|images|photo|photos|photograph|picture|file|scan|screenshot|reference)\b"
+    r"(?!['’]s|\s+(?:style|lighting|colou?rs?|palette|look|mood|tone|aesthetic|feel)\b)",
+    re.I)
 # ... or of a device or picture inside the scene, right next to the size ("a phone screen showing a 1080x1920 video",
 # "a 768x1024 photo"). A mandatory output size wins over these ("Final output: a video thumbnail at 1080x1920").
 SIZE_DEVICE_BEFORE_RE = re.compile(
@@ -4033,7 +5067,104 @@ SIZE_MANDATORY_BEFORE_RE = re.compile(
     r"deliver(?:ed|s)?|export(?:ed|s)?)\s+(?:(?:natively|directly|only|exactly|always)\s+)?"
     r"(?:(?:it|this|the|an?)\s+(?:image|thumbnail|poster|picture|frame)?\s*)?"
     r"(?:at|in)|exactly|precisely|must\s+be|has\s+to\s+be|strictly|only)\s*[:=]?\s*(?:(?:at|of|to|is|as)\s+)?"
-    r"(?:the\s+)?(?:[\w-]+\s+){0,2}?$", re.I)
+    r"(?:the\s+)?(?:[\w:-]+\s+){0,2}?$", re.I)
+# V11.22: "Generate exactly one 9:16 image at 1080x1920 pixels", "Make exactly one image in 9:16 at 1080x1920",
+# "Generate exactly one 9:16 image of / sized / measuring 1080x1920 pixels": up to nine words of the clause between the
+# verb and the size, without a hedge among them ("preferably", "about", "up to"); see _scene_size for the sizes of
+# things in the scene and SIZE_HEDGE_AFTER_RE for "if possible".
+_SIZE_INTRO = (r"(?:(?:at|in)\s+(?:(?:exactly|precisely|strictly|full|native)\s+){0,2}(?:(?:hd|fhd|uhd|qhd)\s+)?"
+               r"(?:(?:a|the)\s+(?:resolution|size)\s+of\s+)?|of\s+(?:exactly\s+)?|sized\s+(?:at\s+)?|measuring\s+|"
+               r"(?:that|which)\s+(?:is|are)\s+(?:exactly\s+)?|with\s+(?:a|the)\s+(?:size|resolution)\s+of\s+|"
+               r"whose\s+(?:size|resolution)\s+is\s+|\(\s*)")
+_SIZE_VERB = (r"(?:generate[ds]?|generating|render(?:ed|s)?|rendering|create[ds]?|creating|produce[ds]?|producing|"
+              r"deliver(?:ed|s)?|export(?:ed|s)?|make|makes|making|draw|draws|drawing|paint|paints|illustrate[ds]?|"
+              r"illustrating|design|designs|designing|output|outputs|outputting|provide[ds]?|providing|give|gives|"
+              r"giving|return(?:s|ed)?|returning|prepare[ds]?|preparing|send|sends)")
+_SIZE_FILLER_STOP = (r"(?!(?:with|showing|displaying|where|which|that|who|whose|while|and|but|or|then|after|before|"
+                     r"when|"
+                     r"preferably|ideally|possibly|optionally|roughly|approximately|around|about|nearly|almost|up|max|"
+                     r"maximum|min|minimum|least|most|if)\b)")
+SIZE_GENERATE_AT_RE = re.compile(rf"\b{_SIZE_VERB}\s+(?:{_SIZE_FILLER_STOP}[\w:'’-]+\s+){{0,12}}?{_SIZE_INTRO}$", re.I)
+# ... across commas ("Generate one image of the protagonist, vertical 9:16, at 1080x1920"): only when the clause names
+# the size's own ratio (see size_role).
+SIZE_GENERATE_AT_COMMA_RE = re.compile(
+    rf"\b{_SIZE_VERB}\s+(?:{_SIZE_FILLER_STOP}[\w:'’-]+,?\s+){{0,14}}?{_SIZE_INTRO}$", re.I)
+# V11.22: "Generate exactly one 9:16 image, 1080x1920 pixels.": the size right after the image noun and a comma.
+SIZE_GENERATE_COMMA_RE = re.compile(
+    rf"\b{_SIZE_VERB}\s+(?:(?!(?:with|showing|displaying|where|"
+    r"which|that|who|whose|while|and|but|or|then|after|before|when|of)\b)[\w:'’-]+\s+){0,8}?(?:image|picture|frame|"
+    r"poster|thumbnail|illustration|artwork|output|portrait|wallpaper)\s*,\s*(?:(?:size|resolution|dimensions?)\s*"
+    r"[:=]?\s*)?$", re.I)
+# V11.22: words right after such a size that make it a preference or a bound, not a demand.
+SIZE_HEDGE_AFTER_RE = re.compile(
+    r"^\s*(?:pixels?|px)?\s*[,(]?\s*(?:if\s+(?:possible|available|supported|feasible|you\s+can|it\s+is\s+(?:possible|"
+    r"available|supported)|you\s+are\s+able(?:\s+to)?|(?:the|your)\s+(?:tool|model|generator|app|system)\s+"
+    r"(?:allows|supports|can|permits|offers\s+it))\b|or\s+something\s+close\b|give\s+or\s+take\b|"
+    r"(?:though|although|but)\s+other\s+(?:[\w:]+\s+)?sizes?\s+(?:also\s+)?(?:work|are\s+(?:fine|ok|okay|"
+    r"acceptable))\b|"
+    r"unless\b|or\s+(?:any|another|other|a\s+(?:similar|different|smaller|larger|bigger|lower|higher|close|"
+    r"comparable)|the\s+(?:closest|nearest)|similar|larger|bigger|higher|smaller|lower|so|more|less|close|near|"
+    r"thereabouts|equivalent|comparable|whatever)\b|(?:where|when|whenever)\s+(?:possible|supported|available|"
+    r"allowed|feasible|you\s+can)\b|(?:though|although|but)\s+(?:any|another|a\s+different)\b[^.;]{0,40}\b(?:works?|"
+    r"is\s+(?:fine|ok|okay|acceptable)|will\s+do)\b|ideally\b|preferabl[ey]\b|preferred\b|optional(?:ly)?\b|"
+    r"approximately\b|roughly\b|at\s+(?:least|most)\b|max(?:imum)?\b|min(?:imum)?\b)", re.I)
+# V11.22: a later clause of the same sentence, or the next sentence's opening, that allows other sizes ("Generate one
+# 9:16 image at 1080x1920; other 9:16 sizes are fine too", "... at 1080x1920. Other sizes are fine."); not "no other
+# size is acceptable".
+OTHER_SIZES_FINE_RE = re.compile(
+    r"^(?:[^.!?]{0,80}?|[^.!?]{0,40}[.!?]\s+)(?<!\bno\s)(?<!\bnot\s)\b(?:other|any|different|alternative)\s+"
+    r"(?:[\w:]+\s+){0,2}?(?:sizes?|resolutions?|dimensions?)\s+(?:(?:are|is|will\s+be|would\s+be)\s+)?"
+    r"(?:also\s+|equally\s+)?(?:fine|ok|okay|acceptable|allowed|accepted|welcome|work|will\s+do)\b", re.I)
+# V11.22: the depicted object of a generated image ("Generate an image of a phone screen at 1080x2400"): not the output.
+DEPICTED_DEVICE_RE = re.compile(
+    r"\bof\s+(?:a|an|the|his|her|their|its)?\s*(?:[\w-]+\s+){0,2}?(?:screen|phone|smartphone|monitor|tablet|tv|"
+    r"television|laptop|display|photo|photograph)s?\s+(?:at|in)\s+(?:a\s+|the\s+)?(?:resolution\s+of\s+)?$", re.I)
+# V11.22: a device or a picture in the scene right before "at/in WxH" ("... the protagonist holding a phone at
+# 1080x2400", "... staring at a billboard at 1080x1920"); "for phone screens at 1024x1792" names the output's purpose
+# instead, and "looking at the camera" is no device.
+DEVICE_AT_RE = re.compile(
+    r"(?<![\w-])(?:phone|smartphone|mobile|monitor|tablet|tv|television|laptop|computer|cctv|projector|display|"
+    r"screen|video|clip|reel|footage|film|movie|stream|livestream|recording|broadcast|feed|screenshot|billboard|"
+    r"hoarding|banner|flyer|poster|photo|photograph)s?"
+    rf"(?:\s+(?:screen|display|monitor)s?)?\s+{_SIZE_INTRO}$", re.I)
+RATIO_IN_TEXT_RE = re.compile(r"(?<![\d.])(\d{1,2})\s*:\s*(\d{1,2})(?![\d.])")
+
+
+def _scene_size(span, w, h):
+    """V11.22: in a 'Generate ... at WxH' clause the size belongs to something in the scene, not the output: a device
+    or a video right before it ('... holding a phone at 1080x2400', '... watching a video in 1080x1920'), or a ratio
+    named in the clause that the size does not have."""
+    device = DEVICE_AT_RE.search(span)
+    # The output noun itself ("Generate exactly one 9:16 video frame at ...") is no device in the scene; one after
+    # "of", "showing", "holding", ... is.
+    # "pinning a flyer sized at 1080x1920", "holding an old poster printed at 1080x1920": a size given to another noun
+    # than the output's ("with a size of 1080x1920" is the output's own size).
+    attach = re.search(r"\b([\w-]+)\s+(?:sized\s+(?:at\s+)?|measuring\s+|(?:that|which)\s+(?:is|are)\s+"
+                       r"(?:sized\s+(?:at\s+)?)?|of\s+|(printed|framed|displayed|pinned|hung|hanging|mounted|posted|"
+                       r"taped|projected)\s+(?:at|in)\s+)$", span, re.I)
+    scene_verb = re.search(r"\b(?:holding|carrying|reading|watching|scrolling|clutching|gripping|pinning|hanging|"
+                           r"showing|with)\b", span, re.I)
+    if attach and not re.fullmatch(r"sizes?|resolutions?|dimensions?|formats?|ratios?|aspect|pixels?|canvas",
+                                   attach[1], re.I):
+        output_noun = re.fullmatch(r"image|images|picture|frame|poster|thumbnail|illustration|artwork|output|"
+                                   r"portrait|wallpaper|version|render", attach[1], re.I)
+        if (scene_verb and not output_noun or
+                attach[2] and (not output_noun or scene_verb and scene_verb.start() < attach.start())):
+            return True
+    lead = span[:device.start()].split(None, 1)[-1] if device and " " in span[:device.start()] else ""
+    inside = device and re.search(r"\b(?:of|with|showing|holding|looking|watching|scrolling|staring|reading|on|in|at|"
+                                  r"from|beside|near|inside|carrying|filming|recording|using|playing)\b", lead, re.I)
+    if device and re.match(r"(?:billboard|hoarding|banner|flyer|poster|photo|photograph)", device[0], re.I):
+        # a picture can be the output too ("Generate one 9:16 poster at ...", "in 9:16 as a poster at ..."): only one
+        # that the scene holds, shows or places counts ("staring at a billboard at ...", "of an old photo at ...")
+        inside = re.search(r"\b(?:of|with|showing|holding|looking\s+at|watching|staring\s+at|gazing\s+at|reading|"
+                           r"carrying|beside|near|next\s+to|under|behind|below|above|on|at|pinning|hanging|clutching|"
+                           r"gripping|toward|towards|into)\s+(?:[\w'’-]+\s+){0,3}$", span[:device.start()], re.I)
+    if inside and not re.search(r"\bfor\s+(?:(?:a|an|the|all|any)\s+)?(?:[\w-]+\s+)?$", span[:device.start()], re.I):
+        return True
+    return any(int(b) and h and abs(int(a) / int(b) - w / h) > 0.03 for a, b in RATIO_IN_TEXT_RE.findall(span))
+
+
 SIZE_STRONG_BEFORE_RE = re.compile(r"\b(?:exactly|precisely|strictly|only)\s*[:=]?\s*(?:(?:at|of|to|is|as)\s+)?$", re.I)
 SIZE_MANDATORY_AFTER_RE = re.compile(
     r"^\s*(?:pixels?|px)?\s*(?:only|exactly)\b|^\s*(?:pixels?\s+|px\s+)?(?:canvas|output)\b|"
@@ -4054,13 +5185,25 @@ def size_role(text, m):
     clause without a negation: "No text ... at operator-selected resolution 1024x1792" stays approved); otherwise an
     approved alternative. Failing towards "approved" never rejects a correct image."""
     before, after = _clause_around(text, m.start(), m.end())
+    w, h = int(m[1]), int(m[2])
     if SIZE_NOT_REQUIRED_BEFORE_RE.search(before):
         return "approved"
     if SIZE_ONLY_BEFORE_RE.search(before):
         return "mandatory"
     if SIZE_PROHIBITED_BEFORE_RE.search(before) or SIZE_PROHIBITED_AFTER_RE.match(after):
         return "prohibited"
-    if SIZE_NOT_OUTPUT_BEFORE_RE.search(before) or SIZE_NOT_OUTPUT_AFTER_RE.match(after):
+    not_output_after = SIZE_NOT_OUTPUT_AFTER_RE.match(after)
+    output_ratio = h and (abs(w / h - 9 / 16) <= 0.03 or any(
+        int(b) and abs(int(a) / int(b) - w / h) <= 0.03 for a, b in RATIO_IN_TEXT_RE.findall(text)))
+    if (not_output_after and output_ratio and re.match(r"\s*(?:pixels?\s+|px\s+)?from\b", after, re.I) and
+            (SIZE_GENERATE_AT_RE.search(before) or SIZE_STRONG_BEFORE_RE.search(before))):
+        not_output_after = None      # V11.22: "Generate ... at 1080x1920 pixels from the attached reference photo"
+    source = SIZE_NOT_OUTPUT_BEFORE_RE.search(before)
+    demand = SIZE_GENERATE_AT_RE.search(before)
+    if (source and demand and output_ratio and source.start() > demand.start() and
+            re.match(r"(?:old|older|from|like|was|were|earlier|previous(?:ly)?)\b", source[0], re.I)):
+        source = None                # V11.22: "Generate ... of the protagonist near the old well at 1080x1920 pixels"
+    if source or not_output_after:
         return "other"
     output_verb = re.search(r"\b(?:render|generate|create|produce|output|export|deliver)\w*\s+"
                             r"(?:(?:it|this|the\s+image)\s+)?(?:at|in)\s+(?:[\w-]+\s+){0,3}$", before, re.I)
@@ -4069,10 +5212,36 @@ def size_role(text, m):
         return "other"
     if SIZE_STRONG_BEFORE_RE.search(before) or SIZE_MANDATORY_AFTER_RE.match(after):
         return "mandatory"
-    if not RATIO_NEGATED_BEFORE_RE.search(before) and (SIZE_MANDATORY_BEFORE_RE.search(before) or
-                                                       SIZE_OUTPUT_LABEL_RE.match(before)):
+    if DEPICTED_DEVICE_RE.search(before):
+        return "other"
+    # V11.22: "at 1080x1920 if possible", "...; other 9:16 sizes are fine too" prefer a size, never demand it
+    hedged = SIZE_HEDGE_AFTER_RE.match(after) or OTHER_SIZES_FINE_RE.match(text[m.end():m.end() + 160])
+    if not hedged and not RATIO_NEGATED_BEFORE_RE.search(before) and (SIZE_MANDATORY_BEFORE_RE.search(before) or
+                                                                      SIZE_OUTPUT_LABEL_RE.match(before)):
+        return "mandatory"
+    if re.match(r"\s*(?:pixels?|px)?\s*(?:on|in|across)\s+(?:his|her|their|the|a|an|its)\s+(?:[\w-]+\s+)?(?:phone|"
+                r"smartphone|screen|laptop|tablet|monitor|tv|television|computer|projector|wall|desk)\b"
+                r"(?!\s+(?:screen\s+)?"
+                r"(?:format|ratio|size|resolution|layout|aspect|style|orientation|shape|proportions?)\b)", after, re.I):
+        return "approved"            # V11.22: "... a photo in 1080x1920 on his laptop": a size inside the scene
+    verb = SIZE_GENERATE_AT_RE.search(before) or (
+        SIZE_GENERATE_COMMA_RE.search(before) if re.match(r"\s*(?:pixels?|px)?\s*(?:$|,)", after, re.I) else None)
+    if verb is None:
+        wide = SIZE_GENERATE_AT_COMMA_RE.search(before)
+        ratios = RATIO_IN_TEXT_RE.findall(before[wide.start():]) if wide else []
+        if wide and h and "," in before[wide.start():] and any(
+                int(b) and abs(int(a) / int(b) - w / h) <= 0.03 for a, b in ratios):
+            verb = wide              # "Generate one image of the protagonist, vertical 9:16, at 1080x1920"
+    if (verb and not hedged and not RATIO_NEGATED_BEFORE_RE.search(before) and
+            not _scene_size(before[verb.start():], w, h)):
         return "mandatory"
     return "approved"
+
+
+# V11.22: an explicit alternative next to a size ("1024x1792 or 1080x1920", "the 1024x1792 option", "also accepted").
+ALTERNATIVE_CUE_RE = re.compile(
+    r"\b(?:or|either|option|options|alternative(?:ly)?|also\s+(?:accept\w*|fine|ok|okay|allowed|approved)|acceptable|"
+    r"accepted|operator[- ]selected|if\s+the\s+operator)\b", re.I)
 
 
 def _own_size_cue(after):
@@ -4099,9 +5268,12 @@ class Geometry:
     output sizes the prompt or heading approves, the exact sizes when the prompt makes an output size mandatory, the
     prohibited sizes, and the sizes it names for something else (kept for the report)."""
 
-    def __init__(self, ratios, sizes, exact, prohibited=(), other=()):
+    def __init__(self, ratios, sizes, exact, prohibited=(), other=(), overridden=()):
         self.ratios, self.sizes, self.exact = list(ratios), list(sizes), list(exact)
         self.prohibited, self.other = list(prohibited), list(other)
+        # V11.22: sizes of the heading, or of another sentence without an alternative cue, that the prompt's
+        # mandatory output size overrides.
+        self.overridden = list(overridden)
 
     @property
     def label(self):
@@ -4118,6 +5290,9 @@ class Geometry:
         if self.other:
             text += "; named for something else, not approved as output sizes: " + \
                     ", ".join(f"{w}x{h}" for w, h in self.other)
+        if self.overridden:
+            text += "; overridden by the prompt's mandatory output size: " + \
+                    ", ".join(f"{w}x{h}" for w, h in self.overridden)
         return text
 
 
@@ -4136,6 +5311,8 @@ def output_geometry(prompt, header=""):
             ratios.append((w, h))
     ratios = unique(ratios) or [(9, 16)]
     found = {"mandatory": [], "approved": [], "prohibited": [], "other": []}
+    placed = []                                       # (size, role, from the prompt, sentence start, alternative cue)
+    sentence_of = lambda pos: next((a for a, b, _ in _sentences(prompt) if a <= pos < b), 0)     # noqa: E731
     for text in (prompt, header or ""):
         prev = None
         for m in SIZE_IN_PROMPT_RE.finditer(text):
@@ -4157,14 +5334,29 @@ def output_geometry(prompt, header=""):
                     not SIZE_DIRECT_PROHIBITION_RE.search(before) and not SIZE_PROHIBITED_AFTER_RE.match(after)):
                 role = "approved"        # "Do not generate a second image at 1080x1920" excludes no 9:16 size
             found[role].append((w, h))
+            placed.append(((w, h), role, text is prompt, sentence_of(m.start()) if text is prompt else -1,
+                           bool(ALTERNATIVE_CUE_RE.search(before[-60:] + " " + after[:60]))))
             prev = (m, role)
     # A size the prompt makes mandatory is never excluded by another mention of it.
     prohibited = [s for s in unique(found["prohibited"]) if s not in found["mandatory"]]
     portrait = lambda sizes: [s for s in unique(sizes) if s[1] > s[0] and s not in prohibited]   # noqa: E731
     mandatory, approved = portrait(found["mandatory"]), portrait(found["approved"])
+    overridden = []
+    prompt_mandatory = [size for size, role, own, _, _ in placed if own and role == "mandatory"]
+    if prompt_mandatory:
+        # V11.22: the prompt's mandatory output size controls the output. Alternatives count only when the same
+        # instruction permits them: the same sentence ("operator-selected resolution of 1024x1792 or 1080x1920", "If
+        # the operator selects the 1024x1792 option, plan ... the final 1080x1920 canvas") or an explicit alternative
+        # cue. Sizes in the heading ("Thumbnail · 1024x1792") never widen it.
+        sentences = {start for _, role, own, start, _ in placed if own and role == "mandatory"}
+        allowed = [size for size, role, own, start, cue in placed
+                   if own and role == "approved" and (start in sentences or cue)]
+        mandatory = portrait(prompt_mandatory)
+        overridden = [size for size in portrait(found["approved"]) if size not in allowed and size not in mandatory]
+        approved = [size for size in portrait(allowed) if size not in mandatory]
     exact = unique(mandatory + approved) if mandatory else []
     return Geometry(ratios, [] if mandatory else approved, exact, prohibited,
-                    [s for s in unique(found["other"]) if s not in mandatory + approved])
+                    [s for s in unique(found["other"]) if s not in mandatory + approved], overridden)
 
 
 def ratio_name(w, h):
@@ -6273,9 +7465,30 @@ SWITCH_PROMPT = (
 )
 
 
-def resolve_references(plan, folder, library, seen, stamps, ineligible=None):
+class ReferenceIneligible(ValueError):
+    """V11.22: an episode reference changed on disk during the run and is no longer eligible. Nothing is sent."""
+
+
+def _changed_reference_problem(plan, m, path):
+    """V11.22: the geometry of an episode reference that changed on disk, checked against its own image's required
+    geometry ('' when it meets it). A changed file has no approval: an approval holds only for the file it was given
+    for."""
+    geometry = plan.peer_geometry.get(m)
+    if geometry is None:
+        return ""
+    try:
+        _, w, h = decode(path.read_bytes())
+    except Exception as exc:
+        return f"cannot be decoded ({type(exc).__name__}: {short_err(exc)})"
+    problem = geometry_check(w, h, geometry)
+    return f"is now {w}x{h}: {problem}" if problem else ""
+
+
+def resolve_references(plan, folder, library, seen, stamps, ineligible=None, revalidate=None):
     """Validated files for one plan, aligned 1:1 with plan.refs. Episode files come only from this folder, and only
-    images eligible as references (seen); ineligible: {image: reason} for images kept without that eligibility."""
+    images eligible as references (seen); ineligible: {image: reason} for images kept without that eligibility.
+    revalidate(m, path) -> problem or '': the full eligibility check of an episode image that changed on disk since
+    it was validated (V11.22: geometry, approval of this exact content, duplicates), not only PNG validity."""
     refs, digests = [], {}
     banned = [r for r in plan.refs if (("image", r.image) if r.image is not None else ("asset", r.asset))
               in getattr(plan, "exclusions", [])]
@@ -6297,6 +7510,13 @@ def resolve_references(plan, folder, library, seen, stamps, ineligible=None):
                 # Replaced on disk since validation: re-validate before it may guide another image.
                 if stamp is None or not valid(path):
                     raise ValueError(f"IMG-{m:02d} changed and is no longer a valid anchor: {path.name}")
+                problem = revalidate(m, path) if revalidate is not None else _changed_reference_problem(plan, m, path)
+                if problem:
+                    raise ReferenceIneligible(
+                        f"IMG-{plan.n:02d}: its reference IMG-{m:02d} changed on disk since it was checked and "
+                        f"{problem}, so it is not eligible as a reference. Nothing sent. {path.name} is kept "
+                        "unchanged; replace it with a correct image, delete it to have it generated again, or approve "
+                        "this exact file with --approve EP:IMG on the next run.")
                 log(f"IMG-{m:02d} changed on disk since validation; re-validated before use")
                 stamps[m] = stamp
             item = RefFile(path, "CURRENT EPISODE", ref.roles)
@@ -6364,6 +7584,32 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
         if problems:
             raise ValueError(f"{folder.name}: permanent references unavailable, nothing sent:\n" + "\n".join(problems))
     stamps = {n: fingerprint(output(folder, n)) for n in seen}
+
+    def revalidate(m, path):
+        """V11.22: an episode reference that changed on disk after the audit (the owner's file): the verdict
+        audit_outputs gives that file on the next run. Integrity, the current geometry of image m, approval of exactly
+        this content, and no exact copy of an earlier image; a near-identical picture is kept as the owner's image
+        there and stays eligible (a copy of a later image makes that later image the duplicate). Updates the
+        fingerprints."""
+        try:
+            data = path.read_bytes()
+            _, w, h = decode(data)
+        except Exception as exc:
+            return f"cannot be decoded ({type(exc).__name__}: {short_err(exc)})"
+        digest = sha256_bytes(data)
+        approved = audit.get(m) is not None and audit[m].approved and audit[m].sha == digest
+        problem = geometry_check(w, h, plan_geometry(plans.get(m), items[m])) if m in items else ""
+        if problem and not approved:
+            return f"is now {w}x{h}: {problem}"         # an approval holds only for the file it was given for
+        same = next((k for k, other in sorted(shas.items()) if k < m and other == digest), None)
+        if same is not None:
+            return f"is now a byte-identical copy of IMG-{same:02d}"
+        dh = dhash_bits(data)
+        if dh is None:
+            return "cannot be hashed"
+        seen[m], known[m], shas[m] = dh, dh, digest
+        return ""
+
     ui = asyncio.Lock()
     save = asyncio.Lock()
     episode_cids: Dict[str, str] = {}
@@ -6453,7 +7699,7 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 else:
                     # Re-resolved for every attempt: a retry rebuilds and re-verifies the complete set.
                     refs = await asyncio.to_thread(resolve_references, plan, folder, library, seen, stamps,
-                                                   ineligible)
+                                                   ineligible, revalidate)
                     recoveries = 0
                     data = await slot.generate(n, items[n], folder, plan, refs)
                 slot.assert_epoch(epoch)
@@ -6462,7 +7708,8 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 if gen.submitted(n):
                     raise unresolved(n, exc) from exc
                 raise
-            except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, ReferenceRejected) as exc:
+            except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, ReferenceRejected,
+                    ReferenceIneligible) as exc:
                 if gen.submitted(n):
                     unresolved(n, exc)
                 raise
@@ -6536,8 +7783,9 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                 kept = await asyncio.to_thread(preserve_rejected, folder, n, data, str(exc))
                 gen.set(n, "OUTPUT_REJECTED", tab=slot.name, detail=f"{exc}; download kept as {REJECTED_DIR}/{kept.name}")
                 if getattr(exc, "acceptable", True):
-                    choice = (f"move that file to {dst} to accept it as the owner (the mismatch is then reported, "
-                              f"not corrected), or run with --resubmit {ep_no}:{n} to allow one new generation.")
+                    choice = (f"move that file to {dst} to keep it as the owner's image (the mismatch is then "
+                              f"reported, not corrected; to let it guide later images too, approve it with --approve "
+                              f"{ep_no}:{n}), or run with --resubmit {ep_no}:{n} to allow one new generation.")
                 else:
                     choice = (f"an exact copy cannot be accepted as a second image of the episode; run with "
                               f"--resubmit {ep_no}:{n} to allow one new generation.")
@@ -6601,7 +7849,7 @@ async def episode(context, cfg, folder, items, cooldown, pages, preloaded=False,
                     await produce(slot, n)
                     break
                 except (SameChat, ConversationTooLong, ViewerStuck, UncertainSend, SaveFailed, ReferenceRejected,
-                        SubmittedUnresolved):
+                        SubmittedUnresolved, ReferenceIneligible):
                     # A third chat, an unconfirmed or unresolved submission or a rejected reference set stops the
                     # episode here. A rate limit that outlasts its waits costs one try, as in V11.18.
                     raise
@@ -6798,6 +8046,10 @@ class OutputAudit:
         # transaction is resolved, and agent_inputs are the inputs the image was made from.
         self.resolved_txn, self.agent_inputs = False, None
         self.approved_now = False             # approved as it is in this run (--approve EP:IMG)
+        # V11.22: owner (the owner provided this file: never overwritten) is not approval of a mismatch. approved: an
+        # explicit --approve of exactly this content (now, or recorded with this file's SHA-256).
+        self.approved = False
+        self.geometry_problem = ""
         # The plan the saved image was made from when that was an alternative validated anchor (V11.21): an earlier
         # image it would normally use is kept but not eligible as a reference. alternative_for: those images.
         self.used_plan = None
@@ -6813,10 +8065,12 @@ class OutputAudit:
 
     @property
     def reference_ok(self):
-        """Eligible for automatic reference use (V11.21): technically valid and either meeting the current
-        requirement or explicitly approved by the owner. A KEPT image of an older run (for example of the wrong
-        geometry) is preserved on disk but never guides another image."""
-        return self.done and (self.state != "KEPT" or self.owner)
+        """Eligible for automatic reference use: technically valid and either meeting the current requirement or
+        explicitly approved by the owner. A KEPT image of an older run (for example of the wrong geometry) is preserved
+        on disk but never guides another image (V11.21). V11.22: a file of the wrong geometry is eligible only with an
+        explicit --approve of exactly its content; replacing a file is no approval of its geometry."""
+        return (self.done and (self.state != "KEPT" or self.owner) and
+                (not self.geometry_problem or self.approved))
 
 
 def current_ref_shas(folder, plan, statuses):
@@ -7087,8 +8341,12 @@ def audit_outputs(folder, ep, plans, items, statuses=None, *, deep=None, resubmi
         saved_by_owner = txn is not None
         replaced = rec is not None and rec.get("sha256") not in (None, sha) and not saved_by_agent
         approved = rec is not None and rec.get("sha256") == sha and rec.get("baseline") == "owner"
-        approved_now = n in approve and txn is None
+        # The image here is the owner's (an open transaction at this point means the owner saved its result): it can be
+        # approved; an image whose submission is still unresolved never reaches this line.
+        approved_now = n in approve
         owner = saved_by_owner or replaced or approved or approved_now
+        # V11.22: an explicit approval holds for the exact file it was given for (its record carries that SHA-256).
+        explicit = approved_now or (rec is not None and rec.get("sha256") == sha and bool(rec.get("approved")))
         if deep:
             try:
                 _, w, h = decode(data)
@@ -7163,15 +8421,19 @@ def audit_outputs(folder, ep, plans, items, statuses=None, *, deep=None, resubmi
         plan = plans.get(n)
         # Geometry is reported, never a reason to generate an existing image again (nothing is cropped or resent).
         problem = geometry_check(size[0], size[1], plan_geometry(plan, items[n]))
+        a.approved = explicit
         if problem:
             a.state, a.reasons = "KEPT", a.reasons + [f"geometry mismatch: {problem}"]
-            why = ("accepted by the owner" if owner else
+            a.geometry_problem = problem
+            why = ("approved by the owner with --approve" if explicit else
+                   "provided by the owner" if owner else
                    "saved before the V11.20 geometry check" if not isinstance((rec or {}).get("inputs"), dict) else
                    "saved under an earlier geometry requirement")
             a.notes.append(f"wrong-geometry image kept unchanged ({why}); delete it to have it generated again")
-            if not owner:
+            if not explicit:
                 a.notes.append(f"not eligible as a reference for other images: replace it with a correct image, delete "
-                               f"it to have it generated again, or approve it as it is with --approve {ep_no}:{n}")
+                               f"it to have it generated again, or approve this exact file as it is with --approve "
+                               f"{ep_no}:{n}" + (" (replacing a file is no approval of its geometry)" if owner else ""))
         if plan is None:
             out[n] = a
             continue
